@@ -24,7 +24,10 @@
 use std.test
 use std.bytes
 use std.str
+use asn1oid
+use asn1pkix
 use asn1read
+use asn1univ
 use civil
 use x509cert
 use x509verify
@@ -42,7 +45,7 @@ fn limits() -> AsnLimits
 
 fn at(y: Int, mo: Int, d: Int, h: Int, mi: Int, s: Int) -> CivilDateTime
     match civil.date(y, mo, d)
-        Err(_) => civil.datetime(civil.date_from_epoch_day(0), civil.midnight())
+        Err(_)  => civil.datetime(civil.date_from_epoch_day(0), civil.midnight())
         Ok(day) =>
             match civil.time_of(h, mi, s, 0)
                 Err(_) => civil.datetime(civil.date_from_epoch_day(0), civil.midnight())
@@ -122,7 +125,7 @@ fn test_the_answers_good_revoked_and_unknown() [io]
                 OcspRevoked(when, reason) =>
                     test.assert_eq(ocspcheck.seconds_of(when), ocspcheck.seconds_of(at(2026, 11, 9, 12, 0, 0)))
                     test.assert_eq(reason, 1)
-                _ => test.fail("revoked")
+                _                         => test.fail("revoked")
         Err(e) => test.fail(e.message())
 
     test.case("a serial the index does not list is unknown, not good")
@@ -134,7 +137,8 @@ fn test_the_answers_good_revoked_and_unknown() [io]
         Err(e) => test.fail(e.message())
 
     test.case("the response about one certificate does not answer for another")
-    test.assert_eq(said(run(response_good_hex(), revoked_hex(), None)), "the response has no answer for this certificate")
+    test.assert_eq(said(run(response_good_hex(), revoked_hex(), None)),
+        "the response has no answer for this certificate")
 
 @test
 fn test_requests_agree_with_openssl() [io]
@@ -190,21 +194,26 @@ fn test_requests_agree_with_openssl() [io]
 fn test_the_nonce_must_come_back() [io]
     test.case("a request with a nonce, a response that echoes it")
     test.assert_eq(said(run(response_nonce_hex(), good_hex(), Some(nonce_bytes()))), "good")
-    test.assert_eq(nonce_word(ocspcheck.nonce_check(Some(nonce_bytes()), basic_of(response_nonce_hex()))), "matched")
+    test.assert_eq(nonce_word(ocspcheck.nonce_check(Some(nonce_bytes()), basic_of(response_nonce_hex()))),
+        "matched")
 
     test.case("a different nonce")
-    test.assert_eq(said(run(response_nonce_hex(), good_hex(), Some(bx("00")))), "nonce: the response carries a different nonce")
+    test.assert_eq(said(run(response_nonce_hex(), good_hex(), Some(bx("00")))),
+        "nonce: the response carries a different nonce")
 
     test.case("a nonce asked for and not returned")
-    test.assert_eq(said(run(response_good_hex(), good_hex(), Some(nonce_bytes()))), "nonce: the request carried a nonce and the response carries none")
+    test.assert_eq(said(run(response_good_hex(), good_hex(), Some(nonce_bytes()))),
+        "nonce: the request carried a nonce and the response carries none")
 
     test.case("a nonce returned that was not asked for")
-    test.assert_eq(said(run(response_nonce_hex(), good_hex(), None)), "nonce: the response carries a nonce that was not asked for")
+    test.assert_eq(said(run(response_nonce_hex(), good_hex(), None)),
+        "nonce: the response carries a nonce that was not asked for")
 
     test.case("no nonce either way")
     test.assert_eq(nonce_word(ocspcheck.nonce_check(None, basic_of(response_good_hex()))), "absent")
     test.assert_eq(nonce_word(ocspcheck.nonce_check(None, basic_of(response_nonce_hex()))), "unsolicited")
-    test.assert_eq(nonce_word(ocspcheck.nonce_check(Some(nonce_bytes()), basic_of(response_good_hex()))), "missing")
+    test.assert_eq(nonce_word(ocspcheck.nonce_check(Some(nonce_bytes()), basic_of(response_good_hex()))),
+        "missing")
     test.assert_eq(nonce_word(ocspcheck.nonce_check(Some(bx("00")), basic_of(response_nonce_hex()))), "differs")
 
 @test
@@ -221,13 +230,16 @@ fn test_a_delegated_responder_must_be_authorised() [io]
         _                                  => test.fail("an expired responder is not authorised")
 
     test.case("a responder certificate without the OCSPSigning purpose")
-    test.assert_eq(said(run(response_noeku_hex(), good_hex(), None)), "the signer is not authorized: the responder certificate lacks the OCSP signing purpose")
+    test.assert_eq(said(run(response_noeku_hex(), good_hex(), None)),
+        "the signer is not authorized: the responder certificate lacks the OCSP signing purpose")
 
     test.case("a certificate the CA did not issue")
-    test.assert_eq(said(run(response_stranger_hex(), good_hex(), None)), "the signer is not authorized: the issuer did not sign the responder certificate")
+    test.assert_eq(said(run(response_stranger_hex(), good_hex(), None)),
+        "the signer is not authorized: the issuer did not sign the responder certificate")
 
     test.case("a response that does not carry the responder's certificate")
-    test.assert_eq(said(run(response_nocerts_hex(), good_hex(), None)), "the signer is not authorized: the signer is neither the issuer nor a certificate in the response")
+    test.assert_eq(said(run(response_nocerts_hex(), good_hex(), None)),
+        "the signer is not authorized: the signer is neither the issuer nor a certificate in the response")
 
     test.case("the verifier is consulted for the responder's certificate too")
     match ocspcheck.check(x509verify.no_verifier(), bx(ca_hex()), cert(ca_hex()), bx(response_delegated_hex()),
@@ -253,6 +265,135 @@ fn test_a_damaged_response_does_not_verify() [io]
                           response(response_good_hex()), id_of(OcspSha1, good_hex()), None, now(), ocspcheck.default_policy())
         Err(OcspResponderNotAuthorized(_)) => test.assert(true)
         _                                  => test.fail("the CA is not this issuer")
+
+// ── The verifier, on keys and algorithms it cannot use ──────────────
+
+fn spki(algorithm: AsnOid, params: ?Bytes, data: Bytes) -> AsnSubjectPublicKeyInfo
+    AsnSubjectPublicKeyInfo { algorithm: AsnAlgorithmId { algorithm: algorithm, parameters: params },
+                              public_key: AsnBitString { unused_bits: 0, data: data } }
+
+fn algorithm(o: AsnOid) -> AsnAlgorithmId
+    AsnAlgorithmId { algorithm: o, parameters: None }
+
+// What the verifier answered, in words.
+fn outcome_word(o: X509VerifyOutcome) -> Str
+    match o
+        X509SignatureGood           => "good"
+        X509SignatureBad            => "bad"
+        X509SignatureUncheckable(a) => "uncheckable: " + a
+
+fn p256_params() -> Bytes
+    bx("06082a8648ce3d030107")
+
+fn ecdsa() -> AsnAlgorithmId
+    algorithm(asn1oid.oid_ecdsa_with_sha256())
+
+fn verify_ec(key: AsnSubjectPublicKeyInfo, signature: Bytes) -> Str
+    outcome_word(ocspsig.verify_algorithm(ecdsa(), key, bx("00"), signature))
+
+fn verify_rsa(oid: AsnOid, key: AsnSubjectPublicKeyInfo) -> Str
+    outcome_word(ocspsig.verify_algorithm(algorithm(oid), key, bx("00"), bx("00")))
+
+@test
+fn test_the_verifier_names_what_it_supports() [io]
+    test.assert(ocspsig.supports_algorithm(asn1oid.oid_ecdsa_with_sha256()))
+    test.assert(ocspsig.supports_algorithm(asn1oid.oid_sha256_with_rsa()))
+    test.assert(ocspsig.supports_algorithm(x509verify.oid_sha384_with_rsa()))
+    test.assert(not ocspsig.supports_algorithm(x509verify.oid_sha1_with_rsa()))
+    test.assert(not ocspsig.supports_algorithm(x509verify.oid_rsassa_pss()))
+    test.assert(not ocspsig.supports_algorithm(asn1oid.oid_ed25519()))
+    test.assert_eq(x509verify.verifier_name(ocspsig.verifier()), "ocsp-nv: ECDSA P-256, RSA PKCS#1 v1.5")
+    test.assert(x509verify.supports(ocspsig.verifier(), asn1oid.oid_ecdsa_with_sha256()))
+
+    test.case("an algorithm outside the three is uncheckable, by name")
+    test.assert_eq(outcome_word(ocspsig.verify_algorithm(algorithm(x509verify.oid_sha1_with_rsa()),
+        spki(asn1oid.oid_rsa_encryption(), None, bx("00")),
+        bx("00"),
+        bx("00"))),
+    "uncheckable: sha1WithRSAEncryption")
+
+@test
+fn test_ecdsa_on_keys_that_are_not_p256() [io]
+    test.case("a key that names no curve")
+    test.assert_eq(verify_ec(spki(asn1oid.oid_rsa_encryption(), None, bx("00")), bx("00")),
+        "uncheckable: ecdsa-with-SHA256 with a key that names no curve")
+
+    test.case("a curve other than P-256")
+    test.assert_eq(verify_ec(spki(asn1oid.oid_ec_public_key(), Some(bx("06052b81040022")), bx("04" + "00".repeat(96))),
+        bx("00")),
+    "uncheckable: ecdsa-with-SHA256 on a curve other than P-256")
+
+    test.case("a point that is compressed")
+    test.assert_eq(verify_ec(spki(asn1oid.oid_ec_public_key(), Some(p256_params()), bx("02" + "00".repeat(32))), bx("00")),
+        "uncheckable: ecdsa-with-SHA256 with a key that is not an uncompressed point")
+
+    test.case("a point whose halves are not 32 bytes")
+    test.assert_eq(verify_ec(spki(asn1oid.oid_ec_public_key(), Some(p256_params()), bx("040102")), bx("00")),
+        "bad")
+
+    test.case("a point that is not on the curve")
+    test.assert_eq(verify_ec(spki(asn1oid.oid_ec_public_key(), Some(p256_params()), bx("04" + "01".repeat(64))), bx("00")),
+        "bad")
+
+    test.case("a signature that is not a pair of integers, and one that is for another message")
+    let ca_key = x509cert.public_key_of(cert(ca_hex()))
+    test.assert_eq(verify_ec(ca_key, bx("0500")), "bad")
+    test.assert_eq(verify_ec(ca_key, bx("3006" + "020101" + "020101")), "bad")
+
+@test
+fn test_rsa_on_keys_that_are_not_usable() [io]
+    let rsa_oid = asn1oid.oid_sha256_with_rsa()
+    let rsa_key = asn1oid.oid_rsa_encryption()
+
+    test.case("a key that is not RSA")
+    test.assert_eq(verify_rsa(rsa_oid, spki(asn1oid.oid_ec_public_key(), None, bx("00"))),
+        "uncheckable: sha256WithRSAEncryption with a key that is not an RSA key")
+
+    test.case("a key that is not an RSAPublicKey")
+    test.assert_eq(verify_rsa(rsa_oid, spki(rsa_key, None, bx("0500"))),
+        "uncheckable: sha256WithRSAEncryption with a key that is not an RSAPublicKey")
+    test.assert_eq(verify_rsa(rsa_oid, spki(rsa_key, None, bx("3009" + "020101" + "020101" + "020101"))),
+        "uncheckable: sha256WithRSAEncryption with a key that is not an RSAPublicKey")
+    test.assert_eq(verify_rsa(rsa_oid, spki(rsa_key, None, bx("3004" + "0500" + "0500"))),
+        "uncheckable: sha256WithRSAEncryption with a key that is not an RSAPublicKey")
+    test.assert_eq(verify_rsa(rsa_oid, spki(rsa_key, None, bx("3005" + "020101" + "0500"))),
+        "uncheckable: sha256WithRSAEncryption with a key that is not an RSAPublicKey")
+
+    test.case("a modulus rsa-nv refuses, under both hashes")
+    test.assert_eq(verify_rsa(rsa_oid, spki(rsa_key, None, bx("3006" + "020103" + "020103"))),
+        "uncheckable: sha256WithRSAEncryption with a key rsa-nv refuses")
+    test.assert_eq(verify_rsa(x509verify.oid_sha384_with_rsa(), spki(rsa_key, None, bx("3006" + "020103" + "020103"))),
+        "uncheckable: sha384WithRSAEncryption with a key rsa-nv refuses")
+
+@test
+fn test_a_responder_certificate_is_checked_before_it_is_trusted() [io]
+    test.case("a certificate that is not a certificate is passed over")
+    test.assert_eq(said(run(response_badcert_hex(), good_hex(), None)),
+        "the signer is not authorized: the signer is neither the issuer nor a certificate in the response")
+
+    test.case("a certificate whose two signature algorithms disagree")
+    test.assert_eq(said(run(response_mismatch_hex(), good_hex(), None)),
+        "the signer is not authorized: the responder certificate is malformed")
+
+    test.case("a certificate with an extended key usage that is not OCSP signing")
+    test.assert_eq(said(run(response_wrongeku_hex(), good_hex(), None)),
+        "the signer is not authorized: the responder certificate lacks the OCSP signing purpose")
+
+@test
+fn test_a_responder_named_by_key_is_matched_by_the_hash_of_the_key() [io]
+    let ca = cert(ca_hex())
+    let h = ocspreq.key_hash(OcspSha1, x509cert.public_key_of(ca))
+    match basic_of(response_bykey_hex()).responder
+        OcspByKey(r) => test.assert_eq(bytes.to_hex(r), bytes.to_hex(h))
+        _            => test.fail("by key")
+    test.assert_eq(bytes.len(ocspreq.key_hash(OcspSha256, x509cert.public_key_of(ca))), 32)
+
+    test.case("a name matches the subject of the certificate, and another name does not")
+    let by_name = basic_of(response_good_hex()).responder
+    test.assert(ocspcheck.names_certificate(bx(response_good_hex()), by_name, bx(ca_hex()), ca))
+    test.assert(not ocspcheck.names_certificate(bx(response_good_hex()), by_name, bx(good_hex()), cert(good_hex())))
+    let by_key = basic_of(response_bykey_hex()).responder
+    test.assert(not ocspcheck.names_certificate(bx(response_bykey_hex()), by_key, bx(good_hex()), cert(good_hex())))
 
 // The CA certificate (self-signed, P-256).
 fn ca_hex() -> Str
@@ -463,6 +604,24 @@ fn response_noeku_hex() -> Str
         "db93a1300a06082a8648ce3d0403020348003045022100d7a0021685a57b79b41fda1f75e6a57e5eb04dde505c14a654787d" +
         "2f56741c43022053c058ec3e56f5e4228153e6c6fb27873feb6ef167350f5106f37c5ded39ea21"
 
+// A responder certificate the CA issued for serverAuth only signs.
+fn response_wrongeku_hex() -> Str
+    "308202bb0a0100a08202b4308202b006092b0601050507300101048202a13082029d3081a4a12a3028312630240603550403" +
+        "0c1d6f6373702d6e7620726573706f6e64657220666f722073657276657273180f32303236313131303036303033305a3065" +
+        "3063303b300906052b0e03021a05000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b59326860c4b9ca40" +
+        "9f91d498b275db93a1020210018000180f32303236313131303036303033305aa011180f3230323631313137303630303330" +
+        "5a300a06082a8648ce3d0403020348003045022032b8d95abe543fc03684dd9a976e043c91d6989886252830b2b61502845c" +
+        "1fbe022100ce59a4d572e527a87509a23d9f8b0a7e25ae1ffdfcb81a8881d86b794bb6a556a082019c308201983082019430" +
+        "82013aa00302010202022003300a06082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e76207465737420" +
+        "4341301e170d3236313131303036303033305a170d3237313131303036303033305a30283126302406035504030c1d6f6373" +
+        "702d6e7620726573706f6e64657220666f7220736572766572733059301306072a8648ce3d020106082a8648ce3d03010703" +
+        "4200046dbc49d0ddb744eb31db4c538ea4952f2db1b072b4c1c4643e980913c9eec8f786b3406cd4a7a87a998046b9b42bf4" +
+        "5a9794beac856793f4837d52612f2cbc1ea362306030090603551d130402300030130603551d25040c300a06082b06010505" +
+        "070301301d0603551d0e041604146a6f146890a600b942ba79580b4c5bd87cd16761301f0603551d230418301680147bf79b" +
+        "59326860c4b9ca409f91d498b275db93a1300a06082a8648ce3d0403020348003045022100d875b924f2705b3f37c2d7664c" +
+        "ca66ebe13230d0368dca40e3ec470cfa48beab0220346522abb957b7520af6a8de90f18a1a29e9e3051b88d8d9a153f49d90" +
+        "bcf2ff"
+
 // The CA answers with the responder identified by key hash.
 fn response_bykey_hex() -> Str
     "308202d10a0100a08202ca308202c606092b0601050507300101048202b7308202b33081b5a21604147bf79b59326860c4b9" +
@@ -480,3 +639,37 @@ fn response_bykey_hex() -> Str
         "98b275db93a1300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d0403" +
         "020348003045022051d9a558601cbf4a471f3cfe074408e6cd19929fad9218e2b8126e8a0fec6537022100ba7b6516a88689" +
         "0b7e591d83ca76f508a8de0c2a6dc8c606b3ad7178d47b0492"
+
+// The delegated response with the responder certificate edited so that its two signature algorithm fields disagree (the last ecdsa-with-SHA256 becomes ecdsa-with-SHA384).
+fn response_mismatch_hex() -> Str
+    "308202ad0a0100a08202a6308202a206092b0601050507300101048202933082028f30819da1233021311f301d0603550403" +
+        "0c166f6373702d6e76207465737420726573706f6e646572180f32303236313131303035353330305a30653063303b300906" +
+        "052b0e03021a05000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b59326860c4b9ca409f91d498b275db" +
+        "93a1020210018000180f32303236313131303035353330305aa011180f32303236313131373035353330305a300a06082a86" +
+        "48ce3d040302034700304402207a73207e79b69ca019be747d50fbb3092ffc04705a39856680f9808d3545b88602207b3178" +
+        "b930df101cf866d92c3c3d6bd494a4e057327eec3fccc9dbc6e626573ba0820196308201923082018e30820133a003020102" +
+        "02022001300a06082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e762074657374204341301e170d3236" +
+        "313131303035353330305a170d3237313131303035353330305a3021311f301d06035504030c166f6373702d6e7620746573" +
+        "7420726573706f6e6465723059301306072a8648ce3d020106082a8648ce3d0301070342000402022753bcee23bfdb75b2a7" +
+        "dc7e64e4515f1afe642e0944dbe26181f4933d2b4e93343dc5a2f2732f440eb438e58de46827606f46e84de26ccf05002848" +
+        "8c6da362306030090603551d130402300030130603551d25040c300a06082b06010505070309301d0603551d0e0416041458" +
+        "7426eaf99b2c962451179c42bd0866a26aa400301f0603551d230418301680147bf79b59326860c4b9ca409f91d498b275db" +
+        "93a1300a06082a8648ce3d0403030349003046022100b737e487d3ebdc7eb900258668a26a284fbbf28bf6782cb20bead77a" +
+        "2ddfb1d2022100ec64ba317b093dbd98f4adefa59b35713d763cd3c0b81a8e34373905a8b7a2cd"
+
+// The delegated response with the responder certificate edited to version 10, which is not a certificate.
+fn response_badcert_hex() -> Str
+    "308202ad0a0100a08202a6308202a206092b0601050507300101048202933082028f30819da1233021311f301d0603550403" +
+        "0c166f6373702d6e76207465737420726573706f6e646572180f32303236313131303035353330305a30653063303b300906" +
+        "052b0e03021a05000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b59326860c4b9ca409f91d498b275db" +
+        "93a1020210018000180f32303236313131303035353330305aa011180f32303236313131373035353330305a300a06082a86" +
+        "48ce3d040302034700304402207a73207e79b69ca019be747d50fbb3092ffc04705a39856680f9808d3545b88602207b3178" +
+        "b930df101cf866d92c3c3d6bd494a4e057327eec3fccc9dbc6e626573ba0820196308201923082018e30820133a003020109" +
+        "02022001300a06082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e762074657374204341301e170d3236" +
+        "313131303035353330305a170d3237313131303035353330305a3021311f301d06035504030c166f6373702d6e7620746573" +
+        "7420726573706f6e6465723059301306072a8648ce3d020106082a8648ce3d0301070342000402022753bcee23bfdb75b2a7" +
+        "dc7e64e4515f1afe642e0944dbe26181f4933d2b4e93343dc5a2f2732f440eb438e58de46827606f46e84de26ccf05002848" +
+        "8c6da362306030090603551d130402300030130603551d25040c300a06082b06010505070309301d0603551d0e0416041458" +
+        "7426eaf99b2c962451179c42bd0866a26aa400301f0603551d230418301680147bf79b59326860c4b9ca409f91d498b275db" +
+        "93a1300a06082a8648ce3d0403020349003046022100b737e487d3ebdc7eb900258668a26a284fbbf28bf6782cb20bead77a" +
+        "2ddfb1d2022100ec64ba317b093dbd98f4adefa59b35713d763cd3c0b81a8e34373905a8b7a2cd"

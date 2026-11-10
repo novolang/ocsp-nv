@@ -216,7 +216,8 @@ pub fn parse_response(src: Bytes, limits: AsnLimits) -> Result<OcspResponse, Ocs
     let status = ocsperr.status_of_code(code)
     match status
         OcspStatusSuccessful => 0
-        _                    => return Ok(OcspResponse { status: status, basic: None })
+        _                    =>
+            return Ok(OcspResponse { status: status, basic: None })
     if list.len(outer) < 2
         return Err(OcspNoResponseBytes)
     let wrapper = ocspext.der(asn1read.expect_context_at(src, outer[1].off, 0, limits))!

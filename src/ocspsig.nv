@@ -55,7 +55,8 @@ pub fn verify_algorithm(alg: AsnAlgorithmId, key: AsnSubjectPublicKeyInfo, messa
 fn verify_ecdsa_p256(named: Str, key: AsnSubjectPublicKeyInfo, message: Bytes,
                      signature: Bytes) -> X509VerifyOutcome
     match asn1pkix.ec_curve_oid(key)
-        Err(_)    => return X509SignatureUncheckable(algorithm: named + " with a key that names no curve")
+        Err(_)    =>
+            return X509SignatureUncheckable(algorithm: named + " with a key that names no curve")
         Ok(curve) =>
             if not asn1oid.equals(curve, asn1oid.oid_prime256v1())
                 return X509SignatureUncheckable(algorithm: named + " on a curve other than P-256")

@@ -1,0 +1,698 @@
+// ocsp_wire_tests.nv — OCSP requests and responses written out byte by
+// byte, with the arithmetic of every length in a comment beside the bytes
+// that carry it, and the faults a reader must refuse.
+//
+// The pieces below are the building blocks.  Each says how many bytes it
+// is.  A DER length byte below 128 is the length itself; 0x81 followed by
+// one byte is a length from 128 to 255.
+
+use std.test
+use std.bytes
+use std.str
+use asn1oid
+use ocspoid
+use asn1read
+use civil
+use ocsperr
+use ocspext
+use ocspreq
+use ocspresp
+use ocspcheck
+
+fn bx(hex: Str) -> Bytes
+    bytes.from_hex(hex) ?? bytes.zeros(0)
+
+fn limits() -> AsnLimits
+    asn1read.default_limits()
+
+fn at(y: Int, mo: Int, d: Int, h: Int, mi: Int, s: Int) -> CivilDateTime
+    match civil.date(y, mo, d)
+        Err(_)  => civil.datetime(civil.date_from_epoch_day(0), civil.midnight())
+        Ok(day) =>
+            match civil.time_of(h, mi, s, 0)
+                Err(_) => civil.datetime(civil.date_from_epoch_day(0), civil.midnight())
+                Ok(t)  => civil.datetime(day, t)
+
+// ── The pieces ──────────────────────────────────────────────────────
+
+// A CertID: SHA-1, a name hash of twenty 0x11, a key hash of twenty 0x22
+// and serial 5.
+//   hashAlgorithm   30 09 { 06 05 2B0E03021A, 05 00 }       2 + 9  = 11
+//   issuerNameHash  04 14 + 20 bytes                          2 + 20 = 22
+//   issuerKeyHash   04 14 + 20 bytes                          2 + 20 = 22
+//   serialNumber    02 01 05                                  3
+//   content 11 + 22 + 22 + 3 = 58 = 0x3A, so the CertID is    2 + 58 = 60
+fn cert_id_hex() -> Str
+    "303A" + "300906052B0E03021A0500" + "0414" + "11".repeat(20) + "0414" + "22".repeat(20) + "020105"
+
+// The request for that CertID.
+//   Request         30 3C + 60                                62
+//   requestList     30 3E + 62                                64
+//   tbsRequest      30 40 + 64                                66
+//   OCSPRequest     30 42 + 66                                68
+fn request_hex() -> Str
+    "3042" + "3040" + "303E" + "303C" + cert_id_hex()
+
+// The same with the nonce 01020304 in the request extensions.
+//   nonce OID       06 09 2B0601050507300102                  11
+//   extnValue       04 06 { 04 04 01020304 }                  2 + 6 = 8
+//   Extension       30 13 + 19                                21
+//   Extensions      30 15 + 21                                23
+//   [2] EXPLICIT    A2 17 + 23                                25
+//   the tbsRequest has 64 + 25 = 89 = 0x59 bytes of content and 91 with
+//   its header, so the OCSPRequest has 91 = 0x5B bytes of content
+fn request_nonce_hex() -> Str
+    "305B" + "3059" + "303E" + "303C" + cert_id_hex() + "A217" + "3015" + "3013" + "06092B0601050507300102" + "0406" + "0404" + "01020304"
+
+// signatureAlgorithm ecdsa-with-SHA256: 30 0A { 06 08 2A8648CE3D040302 } = 12
+fn sig_alg_hex() -> Str
+    "300A06082A8648CE3D040302"
+
+// A signature BIT STRING of four bytes, not a real signature: 03 05 00 DEADBEEF = 7
+fn sig_hex() -> Str
+    "030500DEADBEEF"
+
+// ResponderID byKey: A2 16 { 04 14 + twenty 0x33 } = 2 + 22 = 24
+fn by_key_hex() -> Str
+    "A216" + "0414" + "33".repeat(20)
+
+// ResponderID byName for CN=test: A1 11 { 30 0F { 31 0D { 30 0B { 06 03 550403, 0C 04 74657374 } } } }
+//   AttributeTypeAndValue 30 0B + 11 = 13, RDN 31 0D + 13 = 15,
+//   RDNSequence 30 0F + 15 = 17, [1] A1 11 + 17 = 19
+fn by_name_hex() -> Str
+    "A111" + "300F" + "310D" + "300B" + "0603550403" + "0C0474657374"
+
+// producedAt 2026-11-10 00:05:00Z: 18 0F + 15 characters = 17
+fn produced_hex() -> Str
+    "180F" + bx_ascii("20261110000500Z")
+
+// thisUpdate 2026-11-10 00:00:00Z = 17
+fn this_hex() -> Str
+    "180F" + bx_ascii("20261110000000Z")
+
+// nextUpdate 2026-11-17 00:00:00Z: A0 11 { 18 0F + 15 } = 19
+fn next_hex() -> Str
+    "A011" + "180F" + bx_ascii("20261117000000Z")
+
+// The hexadecimal of an ASCII string.
+fn bx_ascii(s: Str) -> Str
+    bytes.to_hex(bytes.from_str(s))
+
+// certStatus revoked at 2026-11-09 12:00:00Z for keyCompromise (1):
+//   revocationTime  18 0F + 15                                17
+//   reason          A0 03 { 0A 01 01 }                         5
+//   [1] IMPLICIT    A1 16 + 22                                24
+fn revoked_hex() -> Str
+    "A116" + "180F" + bx_ascii("20261109120000Z") + "A003" + "0A0101"
+
+// A good answer, with nextUpdate.
+//   content 60 + 2 (8000) + 17 + 19 = 98 = 0x62, so 30 62 + 98 = 100
+fn single_good_hex() -> Str
+    "3062" + cert_id_hex() + "8000" + this_hex() + next_hex()
+
+// A revoked answer, no nextUpdate.
+//   content 60 + 24 + 17 = 101 = 0x65, so 30 65 + 101 = 103
+fn single_revoked_hex() -> Str
+    "3065" + cert_id_hex() + revoked_hex() + this_hex()
+
+// An unknown answer, no nextUpdate.
+//   content 60 + 2 (8200) + 17 = 79 = 0x4F, so 30 4F + 79 = 81
+fn single_unknown_hex() -> Str
+    "304F" + cert_id_hex() + "8200" + this_hex()
+
+// Wrap a BasicOCSPResponse as a successful OCSPResponse whose lengths
+// were worked out by hand, one case at a time, below: the caller
+// passes the bytes of the three length headers.
+//   OID id-pkix-ocsp-basic  06 09 2B0601050507300101           11
+fn basic_oid_hex() -> Str
+    "06092B0601050507300101"
+
+// Response C: good, byKey, with nextUpdate.
+//   responses       30 64 + 100                                102
+//   ResponseData    24 + 17 + 102 = 143 = 0x8F: 30 81 8F + 143 146
+//   BasicOCSPResponse 146 + 12 + 7 = 165 = 0xA5: 30 81 A5 + 165 168
+//   response OCTET STRING  04 81 A8 + 168                      171
+//   ResponseBytes   11 + 171 = 182 = 0xB6: 30 81 B6 + 182      185
+//   [0] EXPLICIT    A0 81 B9 + 185                             188
+//   OCSPResponse    3 (0A0100) + 188 = 191 = 0xBF: 30 81 BF + 191
+fn response_c_hex() -> Str
+    "3081BF" + "0A0100" + "A081B9" + "3081B6" + basic_oid_hex() + "0481A8" + "3081A5" + "30818F" + by_key_hex() + produced_hex() + "3064" + single_good_hex() + sig_alg_hex() + sig_hex()
+
+// Response D: revoked, byName, no nextUpdate, with the nonce 01020304 in
+// the response extensions.
+//   nonce extension 3013 + 19 = 21, Extensions 3015 + 21 = 23, [1] A1 17 + 23 = 25
+//   responses       30 67 + 103                                105
+//   ResponseData    19 + 17 + 105 + 25 = 166 = 0xA6: 30 81 A6 + 166  169
+//   BasicOCSPResponse 169 + 12 + 7 = 188 = 0xBC: 30 81 BC + 188      191
+//   OCTET STRING    04 81 BF + 191                             194
+//   ResponseBytes   11 + 194 = 205 = 0xCD: 30 81 CD + 205      208
+//   [0] EXPLICIT    A0 81 D0 + 208                             211
+//   OCSPResponse    3 + 211 = 214 = 0xD6: 30 81 D6 + 214
+fn response_d_hex() -> Str
+    "3081D6" + "0A0100" + "A081D0" + "3081CD" + basic_oid_hex() + "0481BF" + "3081BC" + "3081A6" + by_name_hex() + produced_hex() + "3067" + single_revoked_hex() + "A117" + "3015" + "3013" + "06092B0601050507300102" + "0406" + "0404" + "01020304" + sig_alg_hex() + sig_hex()
+
+// Response E: unknown, byKey, no nextUpdate.
+//   responses       30 51 + 81                                  83
+//   ResponseData    24 + 17 + 83 = 124 = 0x7C: 30 7C + 124     126
+//   BasicOCSPResponse 126 + 12 + 7 = 145 = 0x91: 30 81 91 + 145 148
+//   OCTET STRING    04 81 94 + 148                             151
+//   ResponseBytes   11 + 151 = 162 = 0xA2: 30 81 A2 + 162      165
+//   [0] EXPLICIT    A0 81 A5 + 165                             168
+//   OCSPResponse    3 + 168 = 171 = 0xAB: 30 81 AB + 171
+fn response_e_hex() -> Str
+    "3081AB" + "0A0100" + "A081A5" + "3081A2" + basic_oid_hex() + "048194" + "308191" + "307C" + by_key_hex() + produced_hex() + "3051" + single_unknown_hex() + sig_alg_hex() + sig_hex()
+
+fn the_id() -> OcspCertId
+    OcspCertId { hash: OcspSha1, issuer_name_hash: bx("11".repeat(20)), issuer_key_hash: bx("22".repeat(20)),
+                 serial: bx("05") }
+
+fn basic_of(hex: Str) -> OcspBasicResponse
+    match ocspresp.parse_response(bx(hex), limits())
+        Ok(r)  =>
+            match r.basic
+                Some(b) => b
+                None    => basic_of(response_c_hex())
+        Err(_) => basic_of(response_c_hex())
+
+// What parsing `hex` as a response said, in words.
+fn parse_said(hex: Str) -> Str
+    match ocspresp.parse_response(bx(hex), limits())
+        Ok(r)  => "ok " + ocsperr.status_name(r.status)
+        Err(e) => e.message()
+
+// What writing a request for `ids` said, in words.
+fn encode_said(ids: [OcspCertId], nonce: ?Bytes) -> Str
+    match ocspreq.encode_request(ids, nonce)
+        Ok(_)  => "ok"
+        Err(e) => e.message()
+
+// What parsing `hex` as a request said, in words.
+fn request_said(hex: Str) -> Str
+    match ocspreq.parse_request(bx(hex), limits())
+        Ok(q)  => "ok " + str.from_int(list.len(q.cert_ids))
+        Err(e) => e.message()
+
+// ── Requests ────────────────────────────────────────────────────────
+
+@test
+fn test_the_request_is_the_bytes_worked_out_by_hand() [io]
+    match ocspreq.encode_request([the_id()], None)
+        Ok(der) => test.assert_eq(bytes.to_hex(der), str.lower(request_hex()))
+        Err(e)  => test.fail(e.message())
+
+    test.case("with a nonce")
+    match ocspreq.encode_request([the_id()], Some(bx("01020304")))
+        Ok(der) => test.assert_eq(bytes.to_hex(der), str.lower(request_nonce_hex()))
+        Err(e)  => test.fail(e.message())
+
+    test.case("each reads back")
+    test.assert_eq(request_said(request_hex()), "ok 1")
+    match ocspreq.parse_request(bx(request_nonce_hex()), limits())
+        Ok(q)  =>
+            test.assert(ocspreq.cert_id_equal(q.cert_ids[0], the_id()))
+            match q.nonce
+                Some(n) => test.assert_eq(bytes.to_hex(n), "01020304")
+                None    => test.fail("the nonce is there")
+        Err(e) => test.fail(e.message())
+
+    test.case("a CertID is its own bytes")
+    match ocspreq.encode_cert_id(the_id())
+        Ok(der) => test.assert_eq(bytes.to_hex(der), str.lower(cert_id_hex()))
+        Err(e)  => test.fail(e.message())
+
+@test
+fn test_the_hash_of_a_certificate_id() [io]
+    // SHA-1 of "abc" and SHA-256 of "abc" (FIPS 180-4 examples).
+    test.assert_eq(bytes.to_hex(ocspreq.digest(OcspSha1, bytes.from_str("abc"))),
+        "a9993e364706816aba3e25717850c26c9cd0d89d")
+    test.assert_eq(bytes.to_hex(ocspreq.digest(OcspSha256, bytes.from_str("abc"))),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    test.assert_eq(asn1oid_text(OcspSha1), "1.3.14.3.2.26")
+    test.assert_eq(asn1oid_text(OcspSha256), "2.16.840.1.101.3.4.2.1")
+
+    test.case("two names for the same certificate under different hashes are different ids")
+    let a = the_id()
+    let b = OcspCertId { hash: OcspSha256,
+        issuer_name_hash: a.issuer_name_hash,
+        issuer_key_hash: a.issuer_key_hash,
+        serial: a.serial }
+    test.assert(not ocspreq.cert_id_equal(a, b))
+    let c = OcspCertId { hash: OcspSha1,
+        issuer_name_hash: a.issuer_name_hash,
+        issuer_key_hash: a.issuer_key_hash,
+        serial: bx("06") }
+    test.assert(not ocspreq.cert_id_equal(a, c))
+    let d = OcspCertId { hash: OcspSha1,
+        issuer_name_hash: bx("00"),
+        issuer_key_hash: a.issuer_key_hash,
+        serial: a.serial }
+    test.assert(not ocspreq.cert_id_equal(a, d))
+    let e = OcspCertId { hash: OcspSha1,
+        issuer_name_hash: a.issuer_name_hash,
+        issuer_key_hash: bx("00"),
+        serial: a.serial }
+    test.assert(not ocspreq.cert_id_equal(a, e))
+
+    test.case("a CertID from its parts hashes the name and the key")
+    let made = ocspreq.cert_id_from_parts(OcspSha1, bytes.from_str("abc"), bytes.from_str("abc"), bx("05"))
+    test.assert_eq(bytes.to_hex(made.issuer_name_hash), "a9993e364706816aba3e25717850c26c9cd0d89d")
+    test.assert_eq(bytes.to_hex(made.issuer_key_hash), "a9993e364706816aba3e25717850c26c9cd0d89d")
+
+// The dotted digits of a hash's identifier.
+fn asn1oid_text(h: OcspHash) -> Str
+    asn1oid.oid_text(ocspreq.hash_oid(h))
+
+@test
+fn test_a_request_is_refused_for_each_fault() [io]
+    test.case("no certificate to ask about")
+    test.assert_eq(encode_said([], None), "the requestList is missing")
+    test.assert_eq(request_said("3004" + "3002" + "3000"), "the request is missing")
+
+    test.case("a nonce of the wrong length")
+    match ocspreq.encode_request([the_id()], Some(bx("")))
+        Err(OcspBadNonce(n)) => test.assert_eq(n, 0)
+        _                    => test.fail("an empty nonce is refused")
+    match ocspreq.encode_request([the_id()], Some(bx("00".repeat(33))))
+        Err(OcspBadNonce(n)) => test.assert_eq(n, 33)
+        _                    => test.fail("33 bytes are too many")
+    match ocspreq.encode_request([the_id()], Some(bx("ab".repeat(32))))
+        Ok(_)  => test.assert(true)
+        Err(e) => test.fail(e.message())
+
+    test.case("not DER, and not a request")
+    test.assert_eq(request_said("ffff"), "not DER: asn1: the input ends at byte 2 with 1 more byte(s) needed")
+    test.assert_eq(request_said("3000"), "the tbsRequest is missing")
+    test.assert_eq(request_said("3002" + "3000"), "the requestList is missing")
+
+    test.case("an unknown hash")
+    test.assert_eq(request_said(request_hex().replace("2B0E03021A", "2B0E03021B")),
+        "the hash algorithm 1.3.14.3.2.27 is neither SHA-1 nor SHA-256")
+
+    test.case("a version and a requestor's name before the list are skipped")
+    // [0] EXPLICIT version 0: A0 03 { 02 01 00 } = 5.  The tbsRequest is
+    // 64 + 5 = 69 = 0x45, 71 with its header, so the request is 0x47.
+    test.assert_eq(request_said("3047" + "3045" + "A003020100" + "303E" + "303C" + cert_id_hex()), "ok 1")
+    // [1] EXPLICIT dNSName "test": A1 06 { 82 04 74657374 } = 8.  Both
+    // together are 13, the tbsRequest is 77 = 0x4D, the request 0x4F.
+    test.assert_eq(request_said("304F" + "304D" + "A003020100" + "A106" + "820474657374" + "303E" + "303C" + cert_id_hex()),
+        "ok 1")
+
+    test.case("a tbsRequest with a version and no list")
+    test.assert_eq(request_said("3007" + "3005" + "A003020100"), "the requestList is missing")
+
+    test.case("a signed request is read and reported as signed")
+    // optionalSignature [0] EXPLICIT Signature: A0 xx { 30 xx { alg, bits } }.
+    // The signature here is the 12 + 7 byte pair, so Signature is
+    // 30 13 + 19 = 21, and [0] is A0 15 + 21 = 23.  The request has the
+    // tbsRequest's 66 bytes and these 23: 89 = 0x59 bytes of content.
+    match ocspreq.parse_request(bx("3059" + "3040" + "303E" + "303C" + cert_id_hex() + "A015" + "3013" + sig_alg_hex() + sig_hex()),
+        limits())
+        Ok(q)  => test.assert(q.signed)
+        Err(e) => test.fail(e.message())
+
+// ── Responses ───────────────────────────────────────────────────────
+
+@test
+fn test_a_good_answer_with_a_next_update() [io]
+    test.assert_eq(parse_said(response_c_hex()), "ok successful")
+    let b = basic_of(response_c_hex())
+    test.assert_eq(b.version, 1)
+    test.assert_eq(list.len(b.responses), 1)
+    match b.responder
+        OcspByKey(h) => test.assert_eq(bytes.to_hex(h), "33".repeat(20))
+        _            => test.fail("byKey")
+    test.assert_eq(ocspcheck.seconds_of(b.produced_at), ocspcheck.seconds_of(at(2026, 11, 10, 0, 5, 0)))
+    let s = b.responses[0]
+    test.assert(ocspreq.cert_id_equal(s.cert_id, the_id()))
+    test.assert_eq(ocspresp.cert_status_name(s.status), "good")
+    test.assert_eq(ocspcheck.seconds_of(s.this_update), ocspcheck.seconds_of(at(2026, 11, 10, 0, 0, 0)))
+    match s.next_update
+        Some(n) => test.assert_eq(ocspcheck.seconds_of(n), ocspcheck.seconds_of(at(2026, 11, 17, 0, 0, 0)))
+        None    => test.fail("nextUpdate")
+    test.assert_none(b.nonce)
+
+    test.case("the data the signature covers is the tbsResponseData as it arrived")
+    test.assert_eq(bytes.len(ocspresp.tbs_bytes(bx(response_c_hex()), b)), 146)
+    match ocspresp.signature_bytes(b)
+        Ok(sig) => test.assert_eq(bytes.to_hex(sig), "deadbeef")
+        Err(e)  => test.fail(e.message())
+
+    test.case("the answer for the certificate is found, and for another it is not")
+    test.assert_some(ocspresp.find_response(b, the_id()))
+    let other = OcspCertId { hash: OcspSha1, issuer_name_hash: the_id().issuer_name_hash,
+                             issuer_key_hash: the_id().issuer_key_hash, serial: bx("06") }
+    test.assert_none(ocspresp.find_response(b, other))
+
+@test
+fn test_a_revoked_answer_with_a_nonce_and_a_named_responder() [io]
+    test.assert_eq(parse_said(response_d_hex()), "ok successful")
+    let b = basic_of(response_d_hex())
+    match b.responder
+        OcspByName(n) => test.assert_eq(list.len(n.rdns), 1)
+        _             => test.fail("byName")
+    match b.nonce
+        Some(n) => test.assert_eq(bytes.to_hex(n), "01020304")
+        None    => test.fail("the nonce is in the response extensions")
+    test.assert_eq(list.len(b.extensions), 1)
+    let s = b.responses[0]
+    match s.status
+        OcspRevoked(when, reason) =>
+            test.assert_eq(ocspcheck.seconds_of(when), ocspcheck.seconds_of(at(2026, 11, 9, 12, 0, 0)))
+            test.assert_eq(reason, 1)
+        _                         => test.fail("revoked")
+    test.assert_none(s.next_update)
+    test.assert_eq(ocspresp.cert_status_name(s.status), "revoked, keyCompromise")
+
+@test
+fn test_an_unknown_answer() [io]
+    test.assert_eq(parse_said(response_e_hex()), "ok successful")
+    let s = basic_of(response_e_hex()).responses[0]
+    test.assert_eq(ocspresp.cert_status_name(s.status), "unknown")
+
+@test
+fn test_the_reasons_have_names() [io]
+    let names = ["unspecified", "keyCompromise", "cACompromise", "affiliationChanged", "superseded",
+                 "cessationOfOperation", "certificateHold", "reserved", "removeFromCRL",
+                 "privilegeWithdrawn", "aACompromise"]
+    for code in 0..11
+        test.assert_eq(ocspresp.reason_name(code), names[code])
+    test.assert_eq(ocspresp.reason_name(99), "reserved")
+    test.assert_eq(ocspresp.cert_status_name(OcspGood), "good")
+    test.assert_eq(ocspresp.cert_status_name(OcspUnknown), "unknown")
+
+@test
+fn test_a_response_that_is_a_status_alone() [io]
+    // SEQUENCE { ENUMERATED n }: 30 03 0A 01 nn.
+    test.assert_eq(parse_said("30030A0101"), "ok malformedRequest")
+    test.assert_eq(parse_said("30030A0102"), "ok internalError")
+    test.assert_eq(parse_said("30030A0103"), "ok tryLater")
+    test.assert_eq(parse_said("30030A0105"), "ok sigRequired")
+    test.assert_eq(parse_said("30030A0106"), "ok unauthorized")
+    test.assert_eq(parse_said("30030A0104"), "ok status 4")
+
+    test.case("the status numbers go both ways")
+    for code in 0..8
+        test.assert_eq(ocsperr.status_code(ocsperr.status_of_code(code)), code)
+
+    test.case("a successful response with nothing in it")
+    test.assert_eq(parse_said("30030A0100"), "a successful response has no responseBytes")
+
+@test
+fn test_a_response_is_refused_for_each_fault() [io]
+    test.case("not DER")
+    test.assert_eq(parse_said("ffff"), "not DER: asn1: the input ends at byte 2 with 1 more byte(s) needed")
+    test.assert_eq(parse_said("3000"), "the responseStatus is missing")
+
+    test.case("an ENUMERATED of two bytes")
+    test.assert_eq(parse_said("30040A02" + "0001"), "the ENUMERATED is longer than one byte")
+
+    test.case("a response type other than basic")
+    test.assert_eq(parse_said(response_c_hex().replace("06092B0601050507300101", "06092B0601050507300102")),
+        "the response type 1.3.6.1.5.5.7.48.1.2 is not id-pkix-ocsp-basic")
+
+    test.case("a certStatus that is none of the three")
+    test.assert_eq(parse_said(response_c_hex().replace("8000" + this_hex(), "8300" + this_hex())),
+        "the certStatus is not good, revoked or unknown")
+
+    test.case("a responder identifier that is neither name nor key")
+    test.assert_eq(parse_said(response_c_hex().replace("A216", "A316")),
+        "the responderID is neither byName nor byKey")
+
+    test.case("a SingleResponse with a member that is not nextUpdate or an extension")
+    // The nextUpdate tag A0 becomes A2.
+    test.assert_eq(parse_said(response_c_hex().replace("A011180F", "A211180F")),
+        "the singleResponse has a member that is neither nextUpdate nor singleExtensions")
+
+    test.case("a hash the CertID does not allow")
+    test.assert_eq(parse_said(response_c_hex().replace("2B0E03021A", "2B0E03021B")),
+        "the hash algorithm 1.3.14.3.2.27 is neither SHA-1 nor SHA-256")
+
+@test
+fn test_the_extensions_of_a_response() [io]
+    test.case("a critical extension is read as critical")
+    // Extension: OID 11 + BOOLEAN TRUE 01 01 FF (3) + extnValue 04 06 { 04 04 01020304 } (8) = 22 = 0x16
+    // 30 16 + 22 = 24; Extensions 30 18 + 24 = 26.
+    let critical = bx("3018" + "3016" + "06092B0601050507300102" + "0101FF" + "0406" + "0404" + "01020304")
+    match ocspext.extensions_at(critical, 0, limits())
+        Ok(exts) =>
+            test.assert_eq(list.len(exts), 1)
+            test.assert(exts[0].critical)
+            match ocspext.nonce_of(exts, limits())
+                Ok(Some(n)) => test.assert_eq(bytes.to_hex(n), "01020304")
+                _           => test.fail("a nonce")
+        Err(e)   => test.fail(e.message())
+
+    test.case("an extension with one member is refused")
+    match ocspext.extensions_at(bx("3004" + "3002" + "0500"), 0, limits())
+        Err(OcspBadField(f, _)) => test.assert_eq(f, "extension")
+        _                       => test.fail("an extension is an OID, a flag and a value")
+
+    test.case("no nonce extension is no nonce")
+    match ocspext.nonce_of([], limits())
+        Ok(None) => test.assert(true)
+        _        => test.fail("none")
+
+    test.case("a nonce of the wrong length in the extension is refused")
+    // extnValue 04 02 { 04 00 }: an empty nonce.
+    let empty = bx("3011" + "300F" + "06092B0601050507300102" + "0402" + "0400")
+    match ocspext.extensions_at(empty, 0, limits())
+        Ok(exts) =>
+            match ocspext.nonce_of(exts, limits())
+                Err(OcspBadNonce(n)) => test.assert_eq(n, 0)
+                _                    => test.fail("an empty nonce")
+        Err(e)   => test.fail(e.message())
+
+    test.case("the members of a sequence name the first one missing")
+    match ocspext.members(bx("3003" + "020101"), 0, limits(), 2, ["a", "b"])
+        Err(OcspMissingField(f)) => test.assert_eq(f, "b")
+        _                        => test.fail("b is missing")
+    match ocspext.context_number(bx("0500"), 0, limits())
+        Ok(n)  => test.assert_eq(n, -1)
+        Err(e) => test.fail(e.message())
+
+// ── Freshness ───────────────────────────────────────────────────────
+
+fn single(this_update: CivilDateTime, next_update: ?CivilDateTime) -> OcspSingleResponse
+    OcspSingleResponse { cert_id: the_id(), status: OcspGood, this_update: this_update,
+                         next_update: next_update, extensions: [] }
+
+fn word(f: OcspFreshness) -> Str
+    ocsperr.freshness_name(f)
+
+@test
+fn test_freshness_is_a_function_of_the_clock_and_the_policy() [io]
+    let issued = at(2026, 11, 10, 0, 0, 0)
+    let due = at(2026, 11, 17, 0, 0, 0)
+    let s = single(issued, Some(due))
+    let none = OcspPolicy { skew_seconds: 0, max_age_seconds: 0 }
+    let skewed = OcspPolicy { skew_seconds: 60, max_age_seconds: 0 }
+
+    test.case("between the two times")
+    test.assert_eq(word(ocspcheck.freshness(s, at(2026, 11, 12, 0, 0, 0), none)), "fresh")
+
+    test.case("at each end, exactly")
+    test.assert_eq(word(ocspcheck.freshness(s, issued, none)), "fresh")
+    test.assert_eq(word(ocspcheck.freshness(s, due, none)), "fresh")
+
+    test.case("one second outside, with no skew")
+    test.assert_eq(word(ocspcheck.freshness(s, at(2026, 11, 9, 23, 59, 59), none)), "thisUpdate is in the future")
+    test.assert_eq(word(ocspcheck.freshness(s, at(2026, 11, 17, 0, 0, 1), none)), "nextUpdate has passed")
+
+    test.case("the skew moves both ends by its size")
+    test.assert_eq(word(ocspcheck.freshness(s, at(2026, 11, 9, 23, 59, 0), skewed)), "fresh")
+    test.assert_eq(word(ocspcheck.freshness(s, at(2026, 11, 9, 23, 58, 59), skewed)),
+        "thisUpdate is in the future")
+    test.assert_eq(word(ocspcheck.freshness(s, at(2026, 11, 17, 0, 1, 0), skewed)), "fresh")
+    test.assert_eq(word(ocspcheck.freshness(s, at(2026, 11, 17, 0, 1, 1), skewed)), "nextUpdate has passed")
+
+    test.case("a maximum age is counted from thisUpdate")
+    let day = OcspPolicy { skew_seconds: 0, max_age_seconds: 86400 }
+    test.assert_eq(word(ocspcheck.freshness(s, at(2026, 11, 11, 0, 0, 0), day)), "fresh")
+    test.assert_eq(word(ocspcheck.freshness(s, at(2026, 11, 11, 0, 0, 1), day)), "older than the policy allows")
+
+    test.case("no nextUpdate: fresh only under a maximum age")
+    let open = single(issued, None)
+    test.assert_eq(word(ocspcheck.freshness(open, at(2026, 11, 10, 0, 0, 1), none)),
+        "no nextUpdate and no limit on age")
+    test.assert_eq(word(ocspcheck.freshness(open, at(2026, 11, 10, 12, 0, 0), day)), "fresh")
+    test.assert_eq(word(ocspcheck.freshness(open, at(2026, 11, 11, 0, 0, 1), day)),
+        "older than the policy allows")
+
+    test.case("the default policy")
+    let d = ocspcheck.default_policy()
+    test.assert_eq(d.skew_seconds, 300)
+    test.assert_eq(d.max_age_seconds, 0)
+
+    test.case("the clock counts civil seconds from 1970")
+    test.assert_eq(ocspcheck.seconds_of(at(1970, 1, 1, 0, 0, 0)), 0)
+    test.assert_eq(ocspcheck.seconds_of(at(2000, 1, 1, 0, 0, 0)), 946684800)
+    test.assert_eq(ocspcheck.seconds_of(at(2038, 1, 19, 3, 14, 8)), 2147483648)
+
+@test
+fn test_every_refusal_and_verdict_has_words() [io]
+    let samples = [OcspNoResponseBytes, OcspNoAnswer, OcspSignatureBad,
+                   OcspBadResponseStatus(4), OcspNotBasic("1.2"), OcspUnknownHash("1.3"),
+                   OcspBadNonce(0), OcspNotSuccessful(OcspStatusTryLater),
+                   OcspSignatureUncheckable("x"), OcspResponderNotAuthorized("y"),
+                   OcspNonceMismatch("z"), OcspNotFresh(OcspExpired),
+                   OcspMissingField("f"), OcspBadField("f", "g")]
+    for e in samples
+        test.assert(str.len(e.message()) > 6)
+    test.assert_eq(OcspBadResponseStatus(4).message(), "response status 4 carries no response")
+    test.assert_eq(OcspNotSuccessful(OcspStatusTryLater).message(), "the responder answered tryLater")
+    test.assert_eq(OcspNotFresh(OcspFromTheFuture).message(),
+        "the response is not fresh: thisUpdate is in the future")
+    test.assert_eq(OcspNotFresh(OcspTooOld).message(), "the response is not fresh: older than the policy allows")
+    test.assert_eq(OcspNotFresh(OcspNoNextUpdate).message(),
+        "the response is not fresh: no nextUpdate and no limit on age")
+    test.assert_eq(OcspNotFresh(OcspFresh).message(), "the response is not fresh: fresh")
+    test.assert_eq(OcspNotFresh(OcspExpired).message(), "the response is not fresh: nextUpdate has passed")
+    test.assert_eq(ocsperr.status_name(OcspStatusOther(9)), "status 9")
+
+// ── More hand-worked responses ──────────────────────────────────────
+
+// Response F: Response C with singleExtensions on the answer.
+//   Extension       30 0A { 06 03 551D15, 04 03 0A0101 }       12 (5 + 5 = 10)
+//   Extensions      30 0C + 12                                 14
+//   [1] EXPLICIT    A1 0E + 14                                 16
+//   single answer   98 + 16 = 114 = 0x72: 30 72 + 114          116
+//   responses       30 74 + 116                                118
+//   ResponseData    24 + 17 + 118 = 159 = 0x9F: 30 81 9F + 159 162
+//   BasicOCSPResponse 162 + 12 + 7 = 181 = 0xB5: 30 81 B5 + 181 184
+//   OCTET STRING    04 81 B8 + 184                             187
+//   ResponseBytes   11 + 187 = 198 = 0xC6: 30 81 C6 + 198      201
+//   [0] EXPLICIT    A0 81 C9 + 201                             204
+//   OCSPResponse    3 + 204 = 207 = 0xCF: 30 81 CF + 207
+fn response_f_hex() -> Str
+    "3081CF" + "0A0100" + "A081C9" + "3081C6" + basic_oid_hex() + "0481B8" + "3081B5" + "30819F" + by_key_hex() + produced_hex() + "3074" + "3072" + cert_id_hex() + "8000" + this_hex() + next_hex() + "A10E" + "300C" + "300A" + "0603551D15" + "0403" + "0A0101" + sig_alg_hex() + sig_hex()
+
+// Response G: Response C with `[0] EXPLICIT version` before the responder.
+// The version is A0 03 { 02 01 00 }, 5 bytes, and `ver` is the INTEGER's byte.
+//   ResponseData    5 + 143 = 148 = 0x94: 30 81 94 + 148       151
+//   BasicOCSPResponse 151 + 12 + 7 = 170 = 0xAA: 30 81 AA + 170 173
+//   OCTET STRING    04 81 AD + 173                             176
+//   ResponseBytes   11 + 176 = 187 = 0xBB: 30 81 BB + 187      190
+//   [0] EXPLICIT    A0 81 BE + 190                             193
+//   OCSPResponse    3 + 193 = 196 = 0xC4: 30 81 C4 + 196
+fn response_g_hex(ver: Str) -> Str
+    "3081C4" + "0A0100" + "A081BE" + "3081BB" + basic_oid_hex() + "0481AD" + "3081AA" + "308194" + "A003" + "0201" + ver + by_key_hex() + produced_hex() + "3064" + single_good_hex() + sig_alg_hex() + sig_hex()
+
+// Response H: a version, a responder and a time, and no responses.
+//   ResponseData    5 + 24 + 17 = 46 = 0x2E: 30 2E + 46        48
+//   BasicOCSPResponse 48 + 12 + 7 = 67 = 0x43: 30 43 + 67      69
+//   OCTET STRING    04 45 + 69                                 71
+//   ResponseBytes   11 + 71 = 82 = 0x52: 30 52 + 82            84
+//   [0] EXPLICIT    A0 54 + 84                                 86
+//   OCSPResponse    3 + 86 = 89 = 0x59: 30 59 + 89
+fn response_h_hex() -> Str
+    "3059" + "0A0100" + "A054" + "3052" + basic_oid_hex() + "0445" + "3043" + "302E" + "A003" + "020100" + by_key_hex() + produced_hex() + sig_alg_hex() + sig_hex()
+
+@test
+fn test_singleextensions_and_a_version_are_read() [io]
+    test.assert_eq(parse_said(response_f_hex()), "ok successful")
+    test.assert_eq(list.len(basic_of(response_f_hex()).responses[0].extensions), 1)
+
+    test.case("a version of v1")
+    test.assert_eq(parse_said(response_g_hex("00")), "ok successful")
+    test.assert_eq(basic_of(response_g_hex("00")).version, 1)
+
+    test.case("a version other than v1")
+    test.assert_eq(parse_said(response_g_hex("01")), "the version is not v1")
+
+    test.case("a version and no responses")
+    test.assert_eq(parse_said(response_h_hex()), "the responses is missing")
+
+    test.case("a revoked status with no members")
+    test.assert_eq(parse_said(response_c_hex().replace("8000" + this_hex(), "A100" + this_hex())),
+        "the revocationTime is missing")
+
+    test.case("a signature with unused bits")
+    let odd = basic_of(response_c_hex().replace("030500DEADBEEF", "030504DEADBEEF"))
+    match ocspresp.signature_bytes(odd)
+        Err(OcspBadField(f, _)) => test.assert_eq(f, "signature")
+        _                       => test.fail("a signature has no padding bits")
+
+fn said_bytes(r: Result<Bytes, OcspError>) -> Str
+    match r
+        Ok(_)  => "ok"
+        Err(e) => e.message()
+
+fn said_spans(r: Result<[AsnSpan], OcspError>) -> Str
+    match r
+        Ok(_)  => "ok"
+        Err(e) => e.message()
+
+fn said_int(r: Result<Int, OcspError>) -> Str
+    match r
+        Ok(_)  => "ok"
+        Err(e) => e.message()
+
+@test
+fn test_the_helpers_lift_the_readers_and_the_writers_refusals() [io]
+    let r: Result<Bytes, AsnDecodeError> = Err(AsnTruncated(0, 1))
+    test.assert_eq(said_bytes(ocspext.der_bytes(r)),
+        "not DER: asn1: the input ends at byte 0 with 1 more byte(s) needed")
+    let s: Result<[AsnSpan], AsnDecodeError> = Err(AsnTruncated(0, 1))
+    test.assert_eq(said_spans(ocspext.der_spans(s)),
+        "not DER: asn1: the input ends at byte 0 with 1 more byte(s) needed")
+    let w: Result<Int, AsnEncodeError> = Err(AsnBufferTooSmall(4, 1))
+    test.assert_eq(said_int(ocspext.wr(w)), "cannot write: asn1: the value needs 4 byte(s) and the buffer has 1")
+    let b: Result<Bytes, AsnEncodeError> = Err(AsnBufferTooSmall(4, 1))
+    test.assert_eq(said_bytes(ocspext.wr_bytes(b)),
+        "cannot write: asn1: the value needs 4 byte(s) and the buffer has 1")
+
+    test.case("the identifiers")
+    test.assert_eq(asn1oid.oid_text(ocspoid.oid_ocsp()), "1.3.6.1.5.5.7.48.1")
+    test.assert_eq(asn1oid.oid_text(ocspoid.oid_ocsp_nocheck()), "1.3.6.1.5.5.7.48.1.5")
+    test.assert_eq(ocspresp.reason_name(-1), "no reason given")
+
+@test
+fn test_the_names_the_other_tests_do_not_reach() [io]
+    test.assert_eq(asn1oid.oid_text(ocspoid.oid_sha1()), "1.3.14.3.2.26")
+    test.assert_eq(asn1oid.oid_text(ocspoid.oid_sha256()), "2.16.840.1.101.3.4.2.1")
+    test.assert_eq(asn1oid.oid_text(ocspoid.oid_ocsp_basic()), "1.3.6.1.5.5.7.48.1.1")
+    test.assert_eq(asn1oid.oid_text(ocspoid.oid_ocsp_nonce()), "1.3.6.1.5.5.7.48.1.2")
+
+    test.case("a hash is found by its identifier")
+    match ocspreq.hash_of_oid(ocspoid.oid_sha256())
+        Ok(OcspSha256) => test.assert(true)
+        _              => test.fail("SHA-256")
+    match ocspreq.hash_of_oid(ocspoid.oid_sha1())
+        Ok(OcspSha1) => test.assert(true)
+        _            => test.fail("SHA-1")
+    match ocspreq.hash_of_oid(ocspoid.oid_ocsp())
+        Err(OcspUnknownHash(o)) => test.assert_eq(o, "1.3.6.1.5.5.7.48.1")
+        _                       => test.fail("not a hash")
+
+    test.case("a nonce is 1 to 32 bytes")
+    test.assert_eq(said_int(ocspext.check_nonce(bx("00"))), "ok")
+    test.assert_eq(said_int(ocspext.check_nonce(bx("00".repeat(32)))), "ok")
+    test.assert_eq(said_int(ocspext.check_nonce(bx(""))), "a nonce of 0 bytes is not 1 to 32")
+    test.assert_eq(said_int(ocspext.check_nonce(bx("00".repeat(33)))), "a nonce of 33 bytes is not 1 to 32")
+
+    test.case("byte strings are the same when every byte is")
+    test.assert(ocspext.same_bytes(bx("0102"), bx("0102")))
+    test.assert(not ocspext.same_bytes(bx("0102"), bx("0103")))
+    test.assert(not ocspext.same_bytes(bx("0102"), bx("01")))
+
+    test.case("a DER value has the shortest length form that holds the body")
+    test.assert_eq(bytes.to_hex(ocspext.tlv(4, bx("aa"))), "0401aa")
+    test.assert_eq(str.slice(bytes.to_hex(ocspext.tlv(4, bx("00".repeat(127)))), 0, 4), "047f")
+    test.assert_eq(str.slice(bytes.to_hex(ocspext.tlv(4, bx("00".repeat(128)))), 0, 6), "048180")
+    test.assert_eq(str.slice(bytes.to_hex(ocspext.tlv(4, bx("00".repeat(255)))), 0, 6), "0481ff")
+    test.assert_eq(str.slice(bytes.to_hex(ocspext.tlv(4, bx("00".repeat(256)))), 0, 8), "04820100")
+
+    test.case("a request for many certificates is longer than one length byte holds")
+    var ids: [OcspCertId] = []
+    for k in 1..9
+        list.push(ids, OcspCertId { hash: OcspSha256, issuer_name_hash: bx("11".repeat(32)),
+                                    issuer_key_hash: bx("22".repeat(32)), serial: bx("0" + str.from_int(k)) })
+    match ocspreq.encode_request(ids, Some(bx("ab".repeat(32))))
+        Ok(der) =>
+            test.assert(bytes.len(der) > 256)
+            match ocspreq.parse_request(der, limits())
+                Ok(q)  =>
+                    test.assert_eq(list.len(q.cert_ids), 8)
+                    test.assert_eq(bytes.to_hex(q.cert_ids[7].serial), "08")
+                Err(e) => test.fail(e.message())
+        Err(e)  => test.fail(e.message())

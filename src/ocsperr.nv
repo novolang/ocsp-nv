@@ -137,19 +137,19 @@ pub fn freshness_name(f: OcspFreshness) -> Str
 impl Error for OcspError
     fn message(self) -> Str
         match self
-            OcspNotDer(cause)              => "not DER: " + cause.message()
-            OcspNotWritable(cause)         => "cannot write: " + cause.message()
-            OcspMissingField(field)        => "the " + field + " is missing"
-            OcspBadField(field, why)       => "the " + field + " " + why
-            OcspBadResponseStatus(code)    => "response status " + str.from_int(code) + " carries no response"
-            OcspNoResponseBytes            => "a successful response has no responseBytes"
-            OcspNotBasic(oid)              => "the response type " + oid + " is not id-pkix-ocsp-basic"
-            OcspUnknownHash(oid)           => "the hash algorithm " + oid + " is neither SHA-1 nor SHA-256"
-            OcspBadNonce(length)           => "a nonce of " + str.from_int(length) + " bytes is not 1 to 32"
-            OcspNotSuccessful(status)      => "the responder answered " + status_name(status)
-            OcspNoAnswer                   => "the response has no answer for this certificate"
-            OcspSignatureBad               => "the signature does not verify"
-            OcspSignatureUncheckable(alg)  => "the verifier does not implement " + alg
-            OcspResponderNotAuthorized(w)  => "the signer is not authorized: " + w
-            OcspNonceMismatch(why)         => "nonce: " + why
-            OcspNotFresh(f)                => "the response is not fresh: " + freshness_name(f)
+            OcspNotDer(cause)             => "not DER: " + cause.message()
+            OcspNotWritable(cause)        => "cannot write: " + cause.message()
+            OcspMissingField(field)       => "the " + field + " is missing"
+            OcspBadField(field, why)      => "the " + field + " " + why
+            OcspBadResponseStatus(code)   => "response status " + str.from_int(code) + " carries no response"
+            OcspNoResponseBytes           => "a successful response has no responseBytes"
+            OcspNotBasic(oid)             => "the response type " + oid + " is not id-pkix-ocsp-basic"
+            OcspUnknownHash(oid)          => "the hash algorithm " + oid + " is neither SHA-1 nor SHA-256"
+            OcspBadNonce(length)          => "a nonce of " + str.from_int(length) + " bytes is not 1 to 32"
+            OcspNotSuccessful(status)     => "the responder answered " + status_name(status)
+            OcspNoAnswer                  => "the response has no answer for this certificate"
+            OcspSignatureBad              => "the signature does not verify"
+            OcspSignatureUncheckable(alg) => "the verifier does not implement " + alg
+            OcspResponderNotAuthorized(w) => "the signer is not authorized: " + w
+            OcspNonceMismatch(why)        => "nonce: " + why
+            OcspNotFresh(f)               => "the response is not fresh: " + freshness_name(f)

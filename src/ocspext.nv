@@ -22,6 +22,11 @@ pub fn der<T>(r: Result<T, AsnDecodeError>) -> Result<T, OcspError> []
 
 // The same for a result that is a byte buffer, which is answered as a
 // copy.
+//
+// workaround(generic-result-adapter-refused-for-list-payload): `der` is
+// generic, and a generic function that answers a list payload is refused
+// when another module calls it, so the list and buffer payloads have a
+// function of their own.
 pub fn der_bytes(r: Result<Bytes, AsnDecodeError>) -> Result<Bytes, OcspError>
     match r
         Ok(v)  => Ok(bytes.clone(v))
@@ -102,3 +107,17 @@ pub fn check_nonce(n: Bytes) -> Result<Int, OcspError>
 // Whether two byte strings hold the same bytes.
 pub fn same_bytes(a: Bytes, b: Bytes) -> Bool
     bytes.to_hex(a) == bytes.to_hex(b)
+
+// A DER value: the identifier octet `tag`, the length, and `body`.
+//
+// The length is written in the short form below 128 bytes, in one length
+// byte from 128 to 255 and in two from 256 to 65535, which is all an OCSP
+// request needs.
+pub fn tlv(tag: Int, body: Bytes) -> Bytes
+    let n = bytes.len(body)
+    if n < 128
+        bytes.concat([bytes.u8(tag), bytes.u8(n), body])
+    elif n < 256
+        bytes.concat([bytes.u8(tag), bytes.u8(0x81), bytes.u8(n), body])
+    else
+        bytes.concat([bytes.u8(tag), bytes.u8(0x82), bytes.u16_be(n), body])

@@ -95,22 +95,17 @@ pub fn cert_id_equal(a: OcspCertId, b: OcspCertId) -> Bool
 fn hash_oid_text(h: OcspHash) -> Str
     asn1oid.oid_text(hash_oid(h))
 
-// A CertID appended to a builder.
-fn put_cert_id(b: AsnBuilder, id: OcspCertId) -> Result<AsnBuilder, OcspError>
-    var x = ocspext.wr(asn1write.begin_sequence(b))!
-    x = ocspext.wr(asn1write.begin_sequence(x))!
-    x = ocspext.wr(asn1write.put_oid(x, hash_oid(id.hash)))!
-    x = ocspext.wr(asn1write.put_null(x))!
-    x = ocspext.wr(asn1write.end(x))!
-    x = ocspext.wr(asn1write.put_octet_string(x, id.issuer_name_hash))!
-    x = ocspext.wr(asn1write.put_octet_string(x, id.issuer_key_hash))!
-    x = ocspext.wr(asn1write.put_integer_bytes(x, id.serial))!
-    ocspext.wr(asn1write.end(x))
+// The DER of an OBJECT IDENTIFIER, header included.
+fn oid_tlv(o: AsnOid) -> Result<Bytes, OcspError>
+    let b = ocspext.wr(asn1write.put_oid(asn1write.builder(asn1write.build_limits()), o))!
+    ocspext.wr_bytes(asn1write.done(b))
 
 // The DER of a CertID.
 pub fn encode_cert_id(id: OcspCertId) -> Result<Bytes, OcspError>
-    let b = put_cert_id(asn1write.builder(asn1write.build_limits()), id)!
-    ocspext.wr_bytes(asn1write.done(b))
+    let alg = ocspext.tlv(0x30, bytes.concat([oid_tlv(hash_oid(id.hash))!, bytes.from_byte_list([5, 0])]))
+    Ok(ocspext.tlv(0x30, bytes.concat([alg, ocspext.tlv(0x04, id.issuer_name_hash),
+                                       ocspext.tlv(0x04, id.issuer_key_hash),
+                                       ocspext.tlv(0x02, id.serial)])))
 
 // The CertID at `off`.
 pub fn decode_cert_id_at(src: Bytes, off: Int, limits: AsnLimits) -> Result<OcspCertId, OcspError>
@@ -142,29 +137,17 @@ pub struct OcspRequest
 pub fn encode_request(ids: [OcspCertId], nonce: ?Bytes) -> Result<Bytes, OcspError>
     if list.len(ids) == 0
         return Err(OcspMissingField("requestList"))
-    var x = ocspext.wr(asn1write.begin_sequence(asn1write.builder(asn1write.build_limits())))!
-    x = ocspext.wr(asn1write.begin_sequence(x))!
-    x = ocspext.wr(asn1write.begin_sequence(x))!
+    var requests: [Bytes] = []
     for id in ids
-        x = ocspext.wr(asn1write.begin_sequence(x))!
-        x = put_cert_id(x, id)!
-        x = ocspext.wr(asn1write.end(x))!
-    x = ocspext.wr(asn1write.end(x))!
+        list.push(requests, ocspext.tlv(0x30, encode_cert_id(id)!))
+    var tbs: [Bytes] = [ocspext.tlv(0x30, bytes.concat(requests))]
     if let Some(n) = nonce
         ocspext.check_nonce(n)!
-        let inner = ocspext.wr(asn1write.put_octet_string(asn1write.builder(asn1write.build_limits()), n))!
-        let value = ocspext.wr_bytes(asn1write.done(inner))!
-        x = ocspext.wr(asn1write.begin_explicit(x, 2))!
-        x = ocspext.wr(asn1write.begin_sequence(x))!
-        x = ocspext.wr(asn1write.begin_sequence(x))!
-        x = ocspext.wr(asn1write.put_oid(x, ocspoid.oid_ocsp_nonce()))!
-        x = ocspext.wr(asn1write.put_octet_string(x, value))!
-        x = ocspext.wr(asn1write.end(x))!
-        x = ocspext.wr(asn1write.end(x))!
-        x = ocspext.wr(asn1write.end(x))!
-    x = ocspext.wr(asn1write.end(x))!
-    x = ocspext.wr(asn1write.end(x))!
-    ocspext.wr_bytes(asn1write.done(x))
+        // extnValue holds the DER of an OCTET STRING.
+        let ext = ocspext.tlv(0x30, bytes.concat([oid_tlv(ocspoid.oid_ocsp_nonce())!,
+                                                  ocspext.tlv(0x04, ocspext.tlv(0x04, n))]))
+        list.push(tbs, ocspext.tlv(0xA2, ocspext.tlv(0x30, ext)))
+    Ok(ocspext.tlv(0x30, ocspext.tlv(0x30, bytes.concat(tbs))))
 
 // Read an OCSPRequest.
 pub fn parse_request(src: Bytes, limits: AsnLimits) -> Result<OcspRequest, OcspError>

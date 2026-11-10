@@ -45,7 +45,7 @@ fn limits() -> AsnLimits
 // A moment on the civil calendar.
 fn at(y: Int, mo: Int, d: Int, h: Int, mi: Int, s: Int) -> CivilDateTime
     match civil.date(y, mo, d)
-        Err(_) => panic_time()
+        Err(_)  => panic_time()
         Ok(day) =>
             match civil.time_of(h, mi, s, 0)
                 Err(_) => panic_time()
@@ -122,8 +122,8 @@ fn test_the_certificate_id_is_the_one_openssl_made() [io]
 
     test.case("the request this package writes is the request openssl wrote, byte for byte")
     match ocspreq.encode_request([id], None)
-        Ok(der)  => test.assert_eq(bytes.to_hex(der), request_hex())
-        Err(_)   => test.fail("a request for one certificate is writable")
+        Ok(der) => test.assert_eq(bytes.to_hex(der), request_hex())
+        Err(_)  => test.fail("a request for one certificate is writable")
 
     test.case("and reads back")
     match ocspreq.parse_request(bx(request_hex()), limits())
@@ -152,7 +152,7 @@ fn test_the_signature_verifies_under_the_issuers_key() [io]
         Err(_) => test.fail("the edit leaves a response")
         Ok(r)  =>
             match r.basic
-                None    => test.fail("still basic")
+                None     => test.fail("still basic")
                 Some(b2) =>
                     match ocspcheck.responder_key(v, at(2026, 11, 10, 6, 0, 0), bx(issuer_hex()), issuer(), bad, b2)
                         Err(_)  => test.fail("the issuer is still the signer")
@@ -169,7 +169,15 @@ fn test_the_signature_verifies_under_the_issuers_key() [io]
 // The whole check of the DigiCert response at `now`, under the default
 // policy and with no nonce sent.
 fn run_at(now: CivilDateTime) -> Result<OcspSingleResponse, OcspError>
-    ocspcheck.check(ocspsig.verifier(), bx(issuer_hex()), issuer(), bx(response_hex()), the_response(), the_id(), None, now, ocspcheck.default_policy())
+    ocspcheck.check(ocspsig.verifier(),
+        bx(issuer_hex()),
+        issuer(),
+        bx(response_hex()),
+        the_response(),
+        the_id(),
+        None,
+        now,
+        ocspcheck.default_policy())
 
 @test
 fn test_a_whole_check_at_chosen_times() [io]
@@ -203,17 +211,41 @@ fn test_a_whole_check_at_chosen_times() [io]
 
     test.case("a policy that wants answers no older than a day")
     let strict = OcspPolicy { skew_seconds: 300, max_age_seconds: 86400 }
-    match ocspcheck.check(v, bx(issuer_hex()), issuer(), bx(response_hex()), r, the_id(), None, at(2026, 11, 10, 22, 9, 3), strict)
+    match ocspcheck.check(v,
+        bx(issuer_hex()),
+        issuer(),
+        bx(response_hex()),
+        r,
+        the_id(),
+        None,
+        at(2026, 11, 10, 22, 9, 3),
+        strict)
         Ok(_)  => test.assert(true)
         Err(e) => test.fail(e.message())
-    match ocspcheck.check(v, bx(issuer_hex()), issuer(), bx(response_hex()), r, the_id(), None, at(2026, 11, 10, 22, 9, 4), strict)
+    match ocspcheck.check(v,
+        bx(issuer_hex()),
+        issuer(),
+        bx(response_hex()),
+        r,
+        the_id(),
+        None,
+        at(2026, 11, 10, 22, 9, 4),
+        strict)
         Err(OcspNotFresh(OcspTooOld)) => test.assert(true)
         _                             => test.fail("older than the policy allows")
 
     test.case("an answer about another certificate is no answer")
     let other = OcspCertId { hash: OcspSha1, issuer_name_hash: the_id().issuer_name_hash,
                              issuer_key_hash: the_id().issuer_key_hash, serial: bx("01") }
-    match ocspcheck.check(v, bx(issuer_hex()), issuer(), bx(response_hex()), r, other, None, at(2026, 11, 10, 0, 0, 0), p)
+    match ocspcheck.check(v,
+        bx(issuer_hex()),
+        issuer(),
+        bx(response_hex()),
+        r,
+        other,
+        None,
+        at(2026, 11, 10, 0, 0, 0),
+        p)
         Err(OcspNoAnswer) => test.assert(true)
         _                 => test.fail("the serial differs")
 
@@ -224,7 +256,15 @@ fn test_the_responders_refusal_is_a_status_and_no_answer() [io]
         Ok(r)  =>
             test.assert_eq(ocsperr.status_name(r.status), "unauthorized")
             test.assert_none(r.basic)
-            match ocspcheck.check(ocspsig.verifier(), bx(issuer_hex()), issuer(), bx(refusal_hex()), r, the_id(), None, at(2026, 11, 10, 0, 0, 0), ocspcheck.default_policy())
+            match ocspcheck.check(ocspsig.verifier(),
+                bx(issuer_hex()),
+                issuer(),
+                bx(refusal_hex()),
+                r,
+                the_id(),
+                None,
+                at(2026, 11, 10, 0, 0, 0),
+                ocspcheck.default_policy())
                 Err(e) => test.assert_eq(e.message(), "the responder answered unauthorized")
                 Ok(_)  => test.fail("a refusal is not an answer")
 
