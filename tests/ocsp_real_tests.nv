@@ -1,0 +1,320 @@
+// ocsp_real_tests.nv — a response from a public certification authority's
+// responder, read, matched to its certificate, verified, and judged for
+// freshness at times the test chooses.
+//
+// WHERE THE BYTES CAME FROM.  On 2026-11-10 at 05:46:02Z the certificate
+// of www.digicert.com was fetched with
+//
+//   openssl s_client -connect www.digicert.com:443 -servername www.digicert.com -showcerts
+//
+// The leaf names the responder http://ocsp.digicert.com in its
+// authorityInfoAccess extension, and its issuer is "DigiCert EV RSA CA
+// G2".  The request was made with
+//
+//   openssl ocsp -no_nonce -sha1 -issuer issuer.pem -cert leaf.pem -reqout request.der
+//
+// and posted with
+//
+//   curl -H 'Content-Type: application/ocsp-request' --data-binary @request.der http://ocsp.digicert.com
+//
+// The 471 bytes that came back are `response_hex`.  A second request with a
+// SHA-256 CertID was answered with the five bytes of `refusal_hex`,
+// status 6, unauthorized.  The same bytes are in tests/data/digicert-2026-11-10/.
+//
+// The response is signed with sha256WithRSAEncryption by the issuing CA
+// itself, so its responder identifier is the SHA-1 hash of the CA's key.
+
+use std.test
+use std.bytes
+use asn1read
+use civil
+use x509cert
+use x509verify
+use ocsperr
+use ocspreq
+use ocspresp
+use ocspcheck
+use ocspsig
+
+fn bx(hex: Str) -> Bytes
+    bytes.from_hex(hex) ?? bytes.zeros(0)
+
+fn limits() -> AsnLimits
+    asn1read.default_limits()
+
+// A moment on the civil calendar.
+fn at(y: Int, mo: Int, d: Int, h: Int, mi: Int, s: Int) -> CivilDateTime
+    match civil.date(y, mo, d)
+        Err(_) => panic_time()
+        Ok(day) =>
+            match civil.time_of(h, mi, s, 0)
+                Err(_) => panic_time()
+                Ok(t)  => civil.datetime(day, t)
+
+fn panic_time() -> CivilDateTime
+    civil.datetime(civil.date_from_epoch_day(0), civil.midnight())
+
+fn leaf() -> X509Cert
+    match x509cert.parse(bx(leaf_hex()), limits())
+        Ok(c)  => c
+        Err(_) => issuer()
+
+fn issuer() -> X509Cert
+    match x509cert.parse(bx(issuer_hex()), limits())
+        Ok(c)  => c
+        Err(_) => leaf()
+
+fn the_id() -> OcspCertId
+    ocspreq.cert_id_for(OcspSha1, bx(leaf_hex()), leaf(), issuer())
+
+fn the_response() -> OcspResponse
+    match ocspresp.parse_response(bx(response_hex()), limits())
+        Ok(r)  => r
+        Err(_) => OcspResponse { status: OcspStatusInternalError, basic: None }
+
+fn the_basic() -> OcspBasicResponse
+    match the_response().basic
+        Some(b) => b
+        None    => the_basic()
+
+@test
+fn test_the_response_is_read_field_by_field() [io]
+    let r = the_response()
+    test.assert_eq(ocsperr.status_code(r.status), 0)
+    let b = the_basic()
+    test.assert_eq(b.version, 1)
+    test.assert_eq(list.len(b.responses), 1)
+    test.assert_eq(list.len(b.certs), 0)
+    test.assert_none(b.nonce)
+
+    test.case("the responder is named by the hash of the CA's key")
+    match b.responder
+        OcspByKey(h) => test.assert_eq(bytes.to_hex(h), "6a4e50bf98689d5b7b2075d45901794866923206")
+        _            => test.fail("DigiCert identifies its responder by key")
+
+    test.case("the times")
+    test.assert_eq(ocspcheck.seconds_of(b.produced_at), ocspcheck.seconds_of(at(2026, 11, 9, 22, 25, 16)))
+    let s = b.responses[0]
+    test.assert_eq(ocspcheck.seconds_of(s.this_update), ocspcheck.seconds_of(at(2026, 11, 9, 22, 9, 3)))
+    match s.next_update
+        Some(n) => test.assert_eq(ocspcheck.seconds_of(n), ocspcheck.seconds_of(at(2026, 11, 16, 21, 9, 3)))
+        None    => test.fail("DigiCert sets nextUpdate")
+
+    test.case("the answer is good, about the certificate the response names")
+    match s.status
+        OcspGood => test.assert(true)
+        _        => test.fail("the certificate is not revoked")
+    test.assert_eq(bytes.to_hex(s.cert_id.issuer_name_hash), "d613075fb6dea11bdf0182d397e1d37c6e925509")
+    test.assert_eq(bytes.to_hex(s.cert_id.issuer_key_hash), "6a4e50bf98689d5b7b2075d45901794866923206")
+    test.assert_eq(bytes.to_hex(s.cert_id.serial), "0f07fcb7c21fb7667c1bfd9496f28b4c")
+
+    test.case("the signature is sha256WithRSAEncryption over a 2048-bit key")
+    test.assert_eq(x509verify.algorithm_name(b.signature_algorithm), "sha256WithRSAEncryption")
+    test.assert_eq(b.signature.unused_bits, 0)
+    test.assert_eq(bytes.len(b.signature.data), 256)
+
+@test
+fn test_the_certificate_id_is_the_one_openssl_made() [io]
+    let id = the_id()
+    test.assert_eq(bytes.to_hex(id.issuer_name_hash), "d613075fb6dea11bdf0182d397e1d37c6e925509")
+    test.assert_eq(bytes.to_hex(id.issuer_key_hash), "6a4e50bf98689d5b7b2075d45901794866923206")
+    test.assert_eq(bytes.to_hex(id.serial), "0f07fcb7c21fb7667c1bfd9496f28b4c")
+
+    test.case("the request this package writes is the request openssl wrote, byte for byte")
+    match ocspreq.encode_request([id], None)
+        Ok(der)  => test.assert_eq(bytes.to_hex(der), request_hex())
+        Err(_)   => test.fail("a request for one certificate is writable")
+
+    test.case("and reads back")
+    match ocspreq.parse_request(bx(request_hex()), limits())
+        Ok(q)  =>
+            test.assert_eq(list.len(q.cert_ids), 1)
+            test.assert(ocspreq.cert_id_equal(q.cert_ids[0], id))
+            test.assert_none(q.nonce)
+            test.assert(not q.signed)
+        Err(_) => test.fail("openssl's request is readable")
+
+@test
+fn test_the_signature_verifies_under_the_issuers_key() [io]
+    let v = ocspsig.verifier()
+    let b = the_basic()
+    match ocspcheck.responder_key(v, at(2026, 11, 10, 6, 0, 0), bx(issuer_hex()), issuer(), bx(response_hex()), b)
+        Err(_)  => test.fail("the issuer signed it")
+        Ok(key) =>
+            match ocspcheck.verify_signature(v, key, bx(response_hex()), b)
+                Ok(_)  => test.assert(true)
+                Err(e) => test.fail(e.message())
+
+    test.case("one changed byte in the signed data fails it")
+    // The last digit of thisUpdate: ...3Z becomes ...4Z.
+    let bad = bx(response_hex().replace("3230323631313039323230393033", "3230323631313039323230393034"))
+    match ocspresp.parse_response(bad, limits())
+        Err(_) => test.fail("the edit leaves a response")
+        Ok(r)  =>
+            match r.basic
+                None    => test.fail("still basic")
+                Some(b2) =>
+                    match ocspcheck.responder_key(v, at(2026, 11, 10, 6, 0, 0), bx(issuer_hex()), issuer(), bad, b2)
+                        Err(_)  => test.fail("the issuer is still the signer")
+                        Ok(key) =>
+                            match ocspcheck.verify_signature(v, key, bad, b2)
+                                Err(OcspSignatureBad) => test.assert(true)
+                                _                     => test.fail("an altered response must not verify")
+
+    test.case("a verifier with no algorithms reports the signature as uncheckable, never as good")
+    match ocspcheck.verify_signature(x509verify.no_verifier(), x509cert.public_key_of(issuer()), bx(response_hex()), b)
+        Err(OcspSignatureUncheckable(a)) => test.assert_eq(a, "sha256WithRSAEncryption")
+        _                                => test.fail("no verifier, no verdict")
+
+// The whole check of the DigiCert response at `now`, under the default
+// policy and with no nonce sent.
+fn run_at(now: CivilDateTime) -> Result<OcspSingleResponse, OcspError>
+    ocspcheck.check(ocspsig.verifier(), bx(issuer_hex()), issuer(), bx(response_hex()), the_response(), the_id(), None, now, ocspcheck.default_policy())
+
+@test
+fn test_a_whole_check_at_chosen_times() [io]
+    let v = ocspsig.verifier()
+    let p = ocspcheck.default_policy()
+    let r = the_response()
+
+    test.case("an hour after the response was produced")
+    match run_at(at(2026, 11, 10, 0, 0, 0))
+        Ok(s)  => test.assert_eq(ocspresp.cert_status_name(s.status), "good")
+        Err(e) => test.fail(e.message())
+
+    test.case("up to nextUpdate, and the skew after it")
+    match run_at(at(2026, 11, 16, 21, 9, 3))
+        Ok(_)  => test.assert(true)
+        Err(e) => test.fail(e.message())
+    match run_at(at(2026, 11, 16, 21, 14, 3))
+        Ok(_)  => test.assert(true)
+        Err(e) => test.fail(e.message())
+    match run_at(at(2026, 11, 16, 21, 14, 4))
+        Err(OcspNotFresh(OcspExpired)) => test.assert(true)
+        _                              => test.fail("a second past the skew is expired")
+
+    test.case("before thisUpdate, past the skew")
+    match run_at(at(2026, 11, 9, 22, 4, 3))
+        Ok(_)  => test.assert(true)
+        Err(e) => test.fail(e.message())
+    match run_at(at(2026, 11, 9, 22, 4, 2))
+        Err(OcspNotFresh(OcspFromTheFuture)) => test.assert(true)
+        _                                    => test.fail("a response from the future is refused")
+
+    test.case("a policy that wants answers no older than a day")
+    let strict = OcspPolicy { skew_seconds: 300, max_age_seconds: 86400 }
+    match ocspcheck.check(v, bx(issuer_hex()), issuer(), bx(response_hex()), r, the_id(), None, at(2026, 11, 10, 22, 9, 3), strict)
+        Ok(_)  => test.assert(true)
+        Err(e) => test.fail(e.message())
+    match ocspcheck.check(v, bx(issuer_hex()), issuer(), bx(response_hex()), r, the_id(), None, at(2026, 11, 10, 22, 9, 4), strict)
+        Err(OcspNotFresh(OcspTooOld)) => test.assert(true)
+        _                             => test.fail("older than the policy allows")
+
+    test.case("an answer about another certificate is no answer")
+    let other = OcspCertId { hash: OcspSha1, issuer_name_hash: the_id().issuer_name_hash,
+                             issuer_key_hash: the_id().issuer_key_hash, serial: bx("01") }
+    match ocspcheck.check(v, bx(issuer_hex()), issuer(), bx(response_hex()), r, other, None, at(2026, 11, 10, 0, 0, 0), p)
+        Err(OcspNoAnswer) => test.assert(true)
+        _                 => test.fail("the serial differs")
+
+@test
+fn test_the_responders_refusal_is_a_status_and_no_answer() [io]
+    match ocspresp.parse_response(bx(refusal_hex()), limits())
+        Err(_) => test.fail("five bytes are a response")
+        Ok(r)  =>
+            test.assert_eq(ocsperr.status_name(r.status), "unauthorized")
+            test.assert_none(r.basic)
+            match ocspcheck.check(ocspsig.verifier(), bx(issuer_hex()), issuer(), bx(refusal_hex()), r, the_id(), None, at(2026, 11, 10, 0, 0, 0), ocspcheck.default_policy())
+                Err(e) => test.assert_eq(e.message(), "the responder answered unauthorized")
+                Ok(_)  => test.fail("a refusal is not an answer")
+
+// The certificate of www.digicert.com served on 2026-11-10 (DER).
+fn leaf_hex() -> Str
+    "308206f0308205d8a00302010202100f07fcb7c21fb7667c1bfd9496f28b4c300d06092a864886f70d01010b05003044310b" +
+        "300906035504061302555331153013060355040a130c446967694365727420496e63311e301c060355040313154469676943" +
+        "65727420455620525341204341204732301e170d3236313031313030303030305a170d3236313132363233353935395a3081" +
+        "c131133011060b2b0601040182373c0201031302555331153013060b2b0601040182373c020102130455746168311d301b06" +
+        "0355040f0c1450726976617465204f7267616e697a6174696f6e311530130603550405130c353239393533372d3031343231" +
+        "0b3009060355040613025553310d300b0603550408130455746168310d300b060355040713044c6568693117301506035504" +
+        "0a130e44696769436572742c20496e632e31193017060355040313107777772e64696769636572742e636f6d30820122300d" +
+        "06092a864886f70d01010105000382010f003082010a0282010100deb0f974d6c699bc824bd6563c2c412c2c4f6c795d44ba" +
+        "70487958943e1e8be0c53b7fd4db3416901dcb4445be57129f4600134843e00aca6050483ed0d8f54ceaefb6ce82189d9226" +
+        "a3c631f6bc2ecc5192bc4d36730a0fed9e932ced259a76b971a6035293a285802fbe28f90b765dee14923a57c25b8be1c820" +
+        "11c4a6ae86454286b8bf79058be1f931a06868bb0549ef9af17122684386988fc8e733634823fdafd9733cfadd818f215ed2" +
+        "5371989bdd59ca21a0c6fe72c1fb7073ad96825e30f2daecee7a8b7035d40f2e4229773cb64959fc8f08bd059fbd0317bf70" +
+        "7865ec19dd87eb01bddcfc776aea62a6638baaba59da7af8abc4694a28b3bb9f470203010001a382035e3082035a301f0603" +
+        "551d230418301680146a4e50bf98689d5b7b2075d45901794866923206301d0603551d0e0416041493298cd02f6fe5f5d25a" +
+        "b576692d0dec13e13abe30290603551d110422302082107777772e64696769636572742e636f6d820c64696769636572742e" +
+        "636f6d304a0603551d2004433041300b06096086480186fd6c02013032060567810c01013029302706082b06010505070201" +
+        "161b687474703a2f2f7777772e64696769636572742e636f6d2f435053300e0603551d0f0101ff0404030205a03013060355" +
+        "1d25040c300a06082b0601050507030130750603551d1f046e306c3034a032a030862e687474703a2f2f63726c332e646967" +
+        "69636572742e636f6d2f44696769436572744556525341434147322e63726c3034a032a030862e687474703a2f2f63726c34" +
+        "2e64696769636572742e636f6d2f44696769436572744556525341434147322e63726c307306082b06010505070101046730" +
+        "65302406082b060105050730018618687474703a2f2f6f6373702e64696769636572742e636f6d303d06082b060105050730" +
+        "028631687474703a2f2f636163657274732e64696769636572742e636f6d2f44696769436572744556525341434147322e63" +
+        "7274300c0603551d130101ff0402300030820180060a2b06010401d679020402048201700482016c016a007600c2317e5745" +
+        "19a345ee7f38deb29041ebc7c2215a22bf7fd5b5ad769ad90e52cd000001a12998d3d8000004030047304502207c9f01d869" +
+        "15c680d90eeb613a7286a05c86ab42fe79bebf9d14e2fceb320c49022100f709fb591d728e8cd6f5eba61015b86f614c0b00" +
+        "d3ec418c89e531af2310e02a007700d76d7d10d1a7f577c2c7e95fd700bff982c9335a65e1d0b3017317c0c8c56977000001" +
+        "a12998d3c7000004030048304602210086ac95a4b5ba105b282e51654c2d2be19bdaa90d6094774b970d45ac9e7b32510221" +
+        "00c58f026969ecb04e1774bedef2a5dae3e7c453028f27c7296cbfb6e2418f45b9007700944e4387faecc1ef81f3192426a8" +
+        "186501c7d35f3802013f72677d55372e19d8000001a12998d3fe0000040300483046022100be0f8b9d0aa75ee839484c998f" +
+        "aa28b3da0a818258a5e6ef226c4aa0346b0fbb022100e3bf45cab81384f61fbde6e6e4accb077d21275965e34729e48d26c8" +
+        "744be2f0300d06092a864886f70d01010b0500038201010003117ac05a8d7e835227c0680b9df405d4bd2d6d703d74c45ed0" +
+        "6854a0831a90a048cd108c5ba1a404fa38c82393a7fdcfd674bfb32ee439b03c47a8ae3d565277d4c3a674c9dff2d2ba21b0" +
+        "fed66976d8bdf28c8863e9dd46f5210323d8adbab388b4fe5cf78d719acf6e94ea547b908777a92e0f95586589e80768272a" +
+        "911bf8b603ebb3242d651f08577fd3c285135885c32f4fd65aae1587eff2a56da6e8eb3728c947c835be855fc5f539b13afa" +
+        "37d8311bc805073c2b6fc4da91571b7c2efed6ff7448e2f364f18024fcbffe9b1f419a79fde533b18df742be99d693da2432" +
+        "7a84565d3a61bb8f5b2f714895d03298034a8def272f0a46ea59307de934"
+
+// Its issuer, DigiCert EV RSA CA G2 (DER).
+fn issuer_hex() -> Str
+    "3082053c30820424a003020102021001678f1fef882255d8b0a70e6b7bb220300d06092a864886f70d01010b05003061310b" +
+        "300906035504061302555331153013060355040a130c446967694365727420496e6331193017060355040b13107777772e64" +
+        "696769636572742e636f6d3120301e06035504031317446967694365727420476c6f62616c20526f6f74204732301e170d32" +
+        "30303730323132343235305a170d3330303730323132343235305a3044310b30090603550406130255533115301306035504" +
+        "0a130c446967694365727420496e63311e301c06035504031315446967694365727420455620525341204341204732308201" +
+        "22300d06092a864886f70d01010105000382010f003082010a0282010100ad1e66cc7f9de4eb7f8317273d11d9f2532037cd" +
+        "f00c1402eee1cb8808d2fa7b3bc2c0007c768776db7fcc25fa918c4b16892bd7df0c3083eb716aa8506a13d7939a8dd19204" +
+        "2196ee796b4e0bb1744b70ae9cae404e3b47637689f26e686b7c6aed06a62f6d16adc5e9e4bf44a0e1fae1465e30621e1d9d" +
+        "6d0b39544685bb751b9435f739bd0aa325abb2e551d004fba7776b9fbea697c672758b99b11511c2c73c09db97efe229ab90" +
+        "a50954d4c8bec040678c4e6d2bc43befc9da5e717e0ec79d409ecd122f9b428a274c7133f6bc9e11c507b904efee70296bfc" +
+        "c2a9eb399579f5a4cb382d927749581b9132e3f916c1a2ffee8b04d7b6404459ac2f647f0203010001a382020b3082020730" +
+        "1d0603551d0e041604146a4e50bf98689d5b7b2075d45901794866923206301f0603551d230418301680144e2254201895e6" +
+        "e36ee60ffafab912ed06178f39300e0603551d0f0101ff040403020186301d0603551d250416301406082b06010505070301" +
+        "06082b0601050507030230120603551d130101ff040830060101ff020100303406082b060105050701010428302630240608" +
+        "2b060105050730018618687474703a2f2f6f6373702e64696769636572742e636f6d307b0603551d1f047430723037a035a0" +
+        "338631687474703a2f2f63726c332e64696769636572742e636f6d2f4469676943657274476c6f62616c526f6f7447322e63" +
+        "726c3037a035a0338631687474703a2f2f63726c342e64696769636572742e636f6d2f4469676943657274476c6f62616c52" +
+        "6f6f7447322e63726c3081ce0603551d200481c63081c33081c00604551d20003081b7302806082b06010505070201161c68" +
+        "747470733a2f2f7777772e64696769636572742e636f6d2f43505330818a06082b06010505070202307e0c7c416e79207573" +
+        "65206f66207468697320436572746966696361746520636f6e737469747574657320616363657074616e6365206f66207468" +
+        "652052656c79696e672050617274792041677265656d656e74206c6f63617465642061742068747470733a2f2f7777772e64" +
+        "696769636572742e636f6d2f7270612d7561300d06092a864886f70d01010b0500038201010052320ac2758dbe3bdb299d83" +
+        "6fc07886fbd94225bc842d1d14b282f0a731a949d9070fba550c31499b7fff07c12cfb5ed3d68e476adf87443b2f46bedddc" +
+        "c132a3d897924c4b84a12002903616dd9e65f3eb4e895cf793f04969e7dc567c0617463b86eb4c0e3ece43d22a83178bf5fe" +
+        "58b04d376f59fe76c24bb1ffa8b1adee056212f4c8754f31f87e25fd78a064c503695989f81e5dedcc122bbc8ea1075fa080" +
+        "46980e4ca782e1333a39dab7fffe45cf7c4df06086551ea56ec719674e415899f7c25fdfcba27ed259a19d83a45c93844784" +
+        "72d6b66cf6953679084a369630ec1b30851893fba13e2ae90f28142dfc8abbdd28827de5c5316338f8b67388"
+
+// The request: SHA-1 CertID, no nonce (openssl ocsp -no_nonce -sha1).
+fn request_hex() -> Str
+    "3051304f304d304b3049300906052b0e03021a05000414d613075fb6dea11bdf0182d397e1d37c6e92550904146a4e50bf98" +
+        "689d5b7b2075d4590179486692320602100f07fcb7c21fb7667c1bfd9496f28b4c"
+
+// The response http://ocsp.digicert.com gave to that request.
+fn response_hex() -> Str
+    "308201d30a0100a08201cc308201c806092b0601050507300101048201b9308201b530819ea21604146a4e50bf98689d5b7b" +
+        "2075d45901794866923206180f32303236313130393232323531365a307330713049300906052b0e03021a05000414d61307" +
+        "5fb6dea11bdf0182d397e1d37c6e92550904146a4e50bf98689d5b7b2075d4590179486692320602100f07fcb7c21fb7667c" +
+        "1bfd9496f28b4c8000180f32303236313130393232303930335aa011180f32303236313131363231303930335a300d06092a" +
+        "864886f70d01010b05000382010100464c3fc6630ffa94bd5230942f68ee2b980997964535dc610fba3d26e938f64d84b1fd" +
+        "eb34e05be5851c42d561e3e2d41805d572d345a870d774e2bb9f2dde960001980f39dd745ea3ef4344ec7959058cc4c4ae44" +
+        "349be6d08e231bf510cc7a5bfb4226d1a3f1f01a641782a99c61f59a62d13e891d9d4b77d3c394c462226a3986fc6438f3c5" +
+        "029dadba1af3a4a8e9ec9011f06939c5fe0bae737ce719d359a4b5e120c860f578036d150c3be9a6b8e3295094096f4e87c0" +
+        "74020da33e4a37949c8f58eb112de9f109d207693b301c64b23044e285dd49c21cfaaa3737b3f6f483580d7353dcbea969e3" +
+        "30ce9003cd9644dedffea5287ff020cead7c6e4a9c"
+
+// The response the same responder gave to a SHA-256 CertID: status 6.
+fn refusal_hex() -> Str
+    "30030a0106"

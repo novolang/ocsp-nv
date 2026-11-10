@@ -1,0 +1,192 @@
+// ocspcheck.nv — what a relying party does with a response (RFC 6960
+// section 3.2): find who signed it, check the signature, check that the
+// signer may speak for the issuer, check the nonce, and check that the
+// answer is current at a time the caller passes.
+//
+// Nothing here reads a clock or performs a signature check of its own.
+// The time is an argument, and the signature check is the `X509Verifier`
+// of x509-nv; `ocspsig.verifier` is one for ECDSA P-256 and RSA.  Each
+// check is a function of its own so that a caller can see which it
+// skipped, and `check` runs them in the order the RFC lists.
+
+use std.bytes
+use asn1oid
+use asn1pkix
+use asn1read
+use civil
+use hashing
+use x509cert
+use x509ext
+use x509verify
+use ocsperr
+use ocspext
+use ocspoid
+use ocspreq
+use ocspresp
+
+// How current a response must be, in seconds.
+pub struct OcspPolicy
+    // How far the caller's clock may differ from the responder's.  A
+    // thisUpdate this far ahead of the clock is still accepted, and so
+    // is a nextUpdate this far behind it.
+    skew_seconds: Int
+    // The oldest a response may be, counted from thisUpdate.  0 sets no
+    // limit.  A response with no nextUpdate is accepted only under a
+    // limit (RFC 6960 section 4.2.2.1).
+    max_age_seconds: Int
+
+// A skew of five minutes and no limit on age.
+pub fn default_policy() -> OcspPolicy
+    OcspPolicy { skew_seconds: 300, max_age_seconds: 0 }
+
+// A time as seconds since 1970-01-01T00:00:00 on the civil calendar.
+// Leap seconds do not exist on this scale, as in RFC 5280.
+pub fn seconds_of(t: CivilDateTime) -> Int
+    civil.epoch_day(t.date) * 86400 + t.time.hour * 3600 + t.time.minute * 60 + t.time.second
+
+// Where a response stands at `now`.
+//
+// Fresh when thisUpdate is not later than `now` plus the skew, and
+// nextUpdate, if there is one, is not earlier than `now` minus the skew.
+// When the policy sets a maximum age, a response older than that is too
+// old whatever its nextUpdate says.  A response with no nextUpdate and
+// no maximum age is not fresh, because nothing says how long it holds.
+pub fn freshness(s: OcspSingleResponse, now: CivilDateTime, policy: OcspPolicy) -> OcspFreshness
+    let t = seconds_of(now)
+    let issued = seconds_of(s.this_update)
+    if issued > t + policy.skew_seconds
+        return OcspFromTheFuture
+    if policy.max_age_seconds > 0 and t - issued > policy.max_age_seconds
+        return OcspTooOld
+    match s.next_update
+        None     =>
+            if policy.max_age_seconds > 0
+                OcspFresh
+            else
+                OcspNoNextUpdate
+        Some(nu) =>
+            if t - policy.skew_seconds > seconds_of(nu)
+                OcspExpired
+            else
+                OcspFresh
+
+// How a response's nonce stands against the request's.
+pub enum OcspNonceCheck
+    // The request had none and the response has none.
+    OcspNonceAbsent
+    // Both have one, and they are the same.
+    OcspNonceMatched
+    // The request had one and the response has none.  RFC 8954 section
+    // 2.2 leaves it to the client whether to accept that.
+    OcspNonceMissing
+    // Both have one, and they differ.
+    OcspNonceDiffers
+    // The request had none and the response has one.
+    OcspNonceUnsolicited
+
+// Compare the nonce that was sent, if any, with the response's.
+pub fn nonce_check(requested: ?Bytes, b: OcspBasicResponse) -> OcspNonceCheck
+    match requested
+        None    =>
+            match b.nonce
+                None    => OcspNonceAbsent
+                Some(_) => OcspNonceUnsolicited
+        Some(r) =>
+            match b.nonce
+                None    => OcspNonceMissing
+                Some(g) =>
+                    if ocspext.same_bytes(r, g)
+                        OcspNonceMatched
+                    else
+                        OcspNonceDiffers
+
+// Whether a responder identifier names the holder of `cert`: by the
+// SHA-1 hash of its public key, or by its subject name.
+//
+// `resp_src` is the buffer the response was read from and `cert_src`
+// the one `cert` was.
+pub fn names_certificate(resp_src: Bytes, id: OcspResponderId, cert_src: Bytes, cert: X509Cert) -> Bool
+    match id
+        OcspByKey(h)   => ocspext.same_bytes(h, hashing.sha1(cert.public_key.public_key.data))
+        OcspByName(n)  =>
+            ocspext.same_bytes(asn1read.span_bytes(resp_src, n.span),
+                               asn1read.span_bytes(cert_src, cert.subject.span))
+
+// The key that must verify the response's signature.
+//
+// RFC 6960 section 4.2.2.2 lets a response be signed by the issuer
+// itself, or by a responder the issuer has delegated to.  A delegated
+// responder's certificate is in the response, is signed by the issuer,
+// is valid at `now`, and has the id-kp-OCSPSigning purpose in its
+// extended key usage.  The certificate's signature is checked with `v`.
+pub fn responder_key(v: X509Verifier, now: CivilDateTime, issuer_src: Bytes, issuer: X509Cert,
+                     resp_src: Bytes, b: OcspBasicResponse) -> Result<AsnSubjectPublicKeyInfo, OcspError>
+    if names_certificate(resp_src, b.responder, issuer_src, issuer)
+        return Ok(x509cert.public_key_of(issuer))
+    for span in b.certs
+        let der = asn1read.span_bytes(resp_src, span)
+        match x509cert.parse(der, asn1read.default_limits())
+            Err(_)   => 0
+            Ok(cert) =>
+                if names_certificate(resp_src, b.responder, der, cert)
+                    authorize_delegate(v, now, issuer, issuer_src, der, cert)!
+                    return Ok(x509cert.public_key_of(cert))
+    Err(OcspResponderNotAuthorized("the signer is neither the issuer nor a certificate in the response"))
+
+// Check a delegated responder's certificate.
+fn authorize_delegate(v: X509Verifier, now: CivilDateTime, issuer: X509Cert, issuer_src: Bytes,
+                      der: Bytes, cert: X509Cert) -> Result<Int, OcspError>
+    match x509verify.verify_certificate(v, x509cert.public_key_of(issuer), der, cert)
+        Err(_)  => return Err(OcspResponderNotAuthorized("the responder certificate is malformed"))
+        Ok(out) =>
+            match out
+                X509SignatureGood           => 0
+                X509SignatureBad            => return Err(OcspResponderNotAuthorized("the issuer did not sign the responder certificate"))
+                X509SignatureUncheckable(a) => return Err(OcspSignatureUncheckable(a))
+    if not x509cert.is_valid_at(cert, now)
+        return Err(OcspResponderNotAuthorized("the responder certificate is not valid at this time"))
+    match x509ext.extended_key_usage(x509cert.extensions_of(cert), asn1read.default_limits())
+        Ok(Some(purposes)) =>
+            if list.contains(purposes, x509ext.oid_kp_ocsp_signing())
+                Ok(0)
+            else
+                Err(OcspResponderNotAuthorized("the responder certificate lacks the OCSP signing purpose"))
+        _ => Err(OcspResponderNotAuthorized("the responder certificate lacks the OCSP signing purpose"))
+
+// Check the response's signature against `key` with the verifier `v`.
+pub fn verify_signature(v: X509Verifier, key: AsnSubjectPublicKeyInfo, resp_src: Bytes,
+                        b: OcspBasicResponse) -> Result<Int, OcspError>
+    let sig = ocspresp.signature_bytes(b)!
+    match x509verify.verify_signature(v, b.signature_algorithm, key, ocspresp.tbs_bytes(resp_src, b), sig)
+        X509SignatureGood           => Ok(0)
+        X509SignatureBad            => Err(OcspSignatureBad)
+        X509SignatureUncheckable(a) => Err(OcspSignatureUncheckable(a))
+
+// Everything a relying party checks, in the order of RFC 6960 section 3.2,
+// and the answer about the certificate `id` names.
+//
+// The response must be successful and basic; be signed by the issuer or
+// by a responder the issuer authorised; verify under `v`; hold an answer
+// for `id`; carry the nonce that was sent, if one was; and be fresh at
+// `now` under `policy`.  Whatever fails is the refusal.  What it answers
+// is the SingleResponse, whose `status` is good, revoked or unknown: a
+// caller that cares about revocation reads that.
+pub fn check(v: X509Verifier, issuer_src: Bytes, issuer: X509Cert, resp_src: Bytes,
+             resp: OcspResponse, id: OcspCertId, requested_nonce: ?Bytes, now: CivilDateTime,
+             policy: OcspPolicy) -> Result<OcspSingleResponse, OcspError>
+    match resp.status
+        OcspStatusSuccessful => 0
+        s                    => return Err(OcspNotSuccessful(s))
+    let Some(b) = resp.basic else return Err(OcspNoResponseBytes)
+    let key = responder_key(v, now, issuer_src, issuer, resp_src, b)!
+    verify_signature(v, key, resp_src, b)!
+    let Some(single) = ocspresp.find_response(b, id) else return Err(OcspNoAnswer)
+    match nonce_check(requested_nonce, b)
+        OcspNonceAbsent     => 0
+        OcspNonceMatched    => 0
+        OcspNonceMissing    => return Err(OcspNonceMismatch("the request carried a nonce and the response carries none"))
+        OcspNonceDiffers    => return Err(OcspNonceMismatch("the response carries a different nonce"))
+        OcspNonceUnsolicited => return Err(OcspNonceMismatch("the response carries a nonce that was not asked for"))
+    match freshness(single, now, policy)
+        OcspFresh => Ok(single)
+        f         => Err(OcspNotFresh(f))

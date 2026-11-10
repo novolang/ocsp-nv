@@ -1,0 +1,155 @@
+// ocsperr.nv — the refusals an OCSP request or response can meet, and
+// the verdicts a check of a response can give.
+//
+// A message that is not DER carries the reader's own refusal, with the
+// byte it was found at.  A message that is DER and is not an OCSP
+// message names the field.  A response that parses and fails a check
+// names the check.
+
+use std.str
+
+// Why a message was not read, not written, or not trusted.
+pub enum OcspError
+    // The bytes are not DER.  `cause` names the offset and the rule.
+    OcspNotDer(cause: AsnDecodeError)
+    // A structure could not be written.
+    OcspNotWritable(cause: AsnEncodeError)
+    // A required field is absent or the structure has fewer members
+    // than the standard requires.
+    OcspMissingField(field: Str)
+    // A field holds a value the standard does not allow.
+    OcspBadField(field: Str, why: Str)
+    // The response status is a number RFC 6960 section 4.2.1 does not
+    // define, or a status that is defined but carries no response.
+    OcspBadResponseStatus(code: Int)
+    // A successful response with no responseBytes.
+    OcspNoResponseBytes
+    // A response of a type other than id-pkix-ocsp-basic, as dotted
+    // digits.
+    OcspNotBasic(oid: Str)
+    // A hash algorithm that is neither SHA-1 nor SHA-256, as dotted
+    // digits.
+    OcspUnknownHash(oid: Str)
+    // A nonce that is empty or longer than 32 bytes (RFC 8954 section 2).
+    OcspBadNonce(length: Int)
+    // The response is not a successful one: the server answered with this
+    // status instead of an answer.
+    OcspNotSuccessful(status: OcspResponseStatus)
+    // The response holds no answer for the certificate asked about.
+    OcspNoAnswer
+    // The signature of the response, or the signature of the delegated
+    // responder's certificate, does not verify.
+    OcspSignatureBad
+    // The verifier does not implement the algorithm the response was
+    // signed with.  `algorithm` is the verifier's name for it.
+    OcspSignatureUncheckable(algorithm: Str)
+    // The response was signed by a key that is not the issuer's and that
+    // the issuer has not authorised (RFC 6960 section 4.2.2.2).
+    OcspResponderNotAuthorized(why: Str)
+    // The request carried a nonce and the response carries a different
+    // one, or none, or carries one that was not asked for.
+    OcspNonceMismatch(why: Str)
+    // The response is not fresh at the time given.
+    OcspNotFresh(freshness: OcspFreshness)
+
+// The status of an OCSPResponse (RFC 6960 section 4.2.1).
+pub enum OcspResponseStatus
+    // 0: the response has valid confirmations.
+    OcspStatusSuccessful
+    // 1: the request was not well formed.
+    OcspStatusMalformedRequest
+    // 2: the responder had an internal error.
+    OcspStatusInternalError
+    // 3: try again later.
+    OcspStatusTryLater
+    // 5: the request must be signed.
+    OcspStatusSigRequired
+    // 6: the request is not authorized for this responder.
+    OcspStatusUnauthorized
+    // Any other number, as it arrived.  4 is not used.
+    OcspStatusOther(code: Int)
+
+// How a response stands against a clock.
+pub enum OcspFreshness
+    // thisUpdate has passed, and nextUpdate has not.
+    OcspFresh
+    // thisUpdate is later than the clock allows for.
+    OcspFromTheFuture
+    // nextUpdate has passed.
+    OcspExpired
+    // The response names no nextUpdate and is older than the policy
+    // allows.
+    OcspTooOld
+    // The response names no nextUpdate and the policy sets no limit on
+    // its age, so nothing says when it stops being current.
+    OcspNoNextUpdate
+
+// The status number that goes on the wire.
+pub fn status_code(s: OcspResponseStatus) -> Int
+    match s
+        OcspStatusSuccessful       => 0
+        OcspStatusMalformedRequest => 1
+        OcspStatusInternalError    => 2
+        OcspStatusTryLater         => 3
+        OcspStatusSigRequired      => 5
+        OcspStatusUnauthorized     => 6
+        OcspStatusOther(n)         => n
+
+// The status a number names.
+pub fn status_of_code(code: Int) -> OcspResponseStatus
+    if code == 0
+        OcspStatusSuccessful
+    elif code == 1
+        OcspStatusMalformedRequest
+    elif code == 2
+        OcspStatusInternalError
+    elif code == 3
+        OcspStatusTryLater
+    elif code == 5
+        OcspStatusSigRequired
+    elif code == 6
+        OcspStatusUnauthorized
+    else
+        OcspStatusOther(code)
+
+// The RFC's words for a status.
+pub fn status_name(s: OcspResponseStatus) -> Str
+    match s
+        OcspStatusSuccessful       => "successful"
+        OcspStatusMalformedRequest => "malformedRequest"
+        OcspStatusInternalError    => "internalError"
+        OcspStatusTryLater         => "tryLater"
+        OcspStatusSigRequired      => "sigRequired"
+        OcspStatusUnauthorized     => "unauthorized"
+        OcspStatusOther(n)         => "status " + str.from_int(n)
+
+// What each freshness verdict means, in words.
+pub fn freshness_name(f: OcspFreshness) -> Str
+    match f
+        OcspFresh         => "fresh"
+        OcspFromTheFuture => "thisUpdate is in the future"
+        OcspExpired       => "nextUpdate has passed"
+        OcspTooOld        => "older than the policy allows"
+        OcspNoNextUpdate  => "no nextUpdate and no limit on age"
+
+// What went wrong, in words, for a caller that logs rather than
+// branches.  `Result<_, OcspError>` requires it.
+impl Error for OcspError
+    fn message(self) -> Str
+        match self
+            OcspNotDer(cause)              => "not DER: " + cause.message()
+            OcspNotWritable(cause)         => "cannot write: " + cause.message()
+            OcspMissingField(field)        => "the " + field + " is missing"
+            OcspBadField(field, why)       => "the " + field + " " + why
+            OcspBadResponseStatus(code)    => "response status " + str.from_int(code) + " carries no response"
+            OcspNoResponseBytes            => "a successful response has no responseBytes"
+            OcspNotBasic(oid)              => "the response type " + oid + " is not id-pkix-ocsp-basic"
+            OcspUnknownHash(oid)           => "the hash algorithm " + oid + " is neither SHA-1 nor SHA-256"
+            OcspBadNonce(length)           => "a nonce of " + str.from_int(length) + " bytes is not 1 to 32"
+            OcspNotSuccessful(status)      => "the responder answered " + status_name(status)
+            OcspNoAnswer                   => "the response has no answer for this certificate"
+            OcspSignatureBad               => "the signature does not verify"
+            OcspSignatureUncheckable(alg)  => "the verifier does not implement " + alg
+            OcspResponderNotAuthorized(w)  => "the signer is not authorized: " + w
+            OcspNonceMismatch(why)         => "nonce: " + why
+            OcspNotFresh(f)                => "the response is not fresh: " + freshness_name(f)

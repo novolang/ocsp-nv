@@ -1,0 +1,194 @@
+// ocspreq.nv — the CertID that names a certificate to a responder, and
+// the request that asks about one or more of them (RFC 6960 sections
+// 4.1.1 and 4.1.2).
+//
+// A CertID is a hash of the issuer's name, a hash of the issuer's public
+// key, and the certificate's serial number.  The hashes are SHA-1 or
+// SHA-256.  Responders answer SHA-1, and some refuse anything else, so
+// `OcspSha1` is the safe choice for a request and `OcspSha256` is the
+// one to write when the responder is known to take it.
+
+use std.bytes
+use asn1oid
+use asn1pkix
+use asn1read
+use asn1univ
+use asn1write
+use hashing
+use x509cert
+use ocsperr
+use ocspext
+use ocspoid
+
+// The hash a CertID uses.
+pub enum OcspHash
+    // SHA-1, `1.3.14.3.2.26`.
+    OcspSha1
+    // SHA-256, `2.16.840.1.101.3.4.2.1`.
+    OcspSha256
+
+// A certificate, as the responder is asked about it.
+pub struct OcspCertId
+    hash: OcspHash
+    // The hash of the DER encoding of the issuer's name, as it appears
+    // in the certificate being checked.
+    issuer_name_hash: Bytes
+    // The hash of the issuer's public key: the bytes inside the BIT
+    // STRING of its SubjectPublicKeyInfo, without the tag, the length or
+    // the count of unused bits.
+    issuer_key_hash: Bytes
+    // The certificate's serial number, as the content bytes of its
+    // INTEGER.
+    serial: Bytes
+
+// The identifier of a hash algorithm.
+pub fn hash_oid(h: OcspHash) -> AsnOid
+    match h
+        OcspSha1   => ocspoid.oid_sha1()
+        OcspSha256 => ocspoid.oid_sha256()
+
+// The hash an identifier names, or the refusal.
+pub fn hash_of_oid(o: AsnOid) -> Result<OcspHash, OcspError>
+    if asn1oid.equals(o, ocspoid.oid_sha1())
+        return Ok(OcspSha1)
+    if asn1oid.equals(o, ocspoid.oid_sha256())
+        return Ok(OcspSha256)
+    Err(OcspUnknownHash(asn1oid.oid_text(o)))
+
+// The digest of `data` under a hash.
+pub fn digest(h: OcspHash, data: Bytes) -> Bytes
+    match h
+        OcspSha1   => hashing.sha1(data)
+        OcspSha256 => hashing.sha256(data)
+
+// A CertID from the three things it hashes: the DER of the issuer's
+// name, the issuer's public key bytes, and the serial number.
+pub fn cert_id_from_parts(h: OcspHash, issuer_name_der: Bytes, issuer_key: Bytes,
+                          serial: Bytes) -> OcspCertId
+    OcspCertId { hash: h, issuer_name_hash: digest(h, issuer_name_der),
+                 issuer_key_hash: digest(h, issuer_key), serial: serial }
+
+// The hash of a public key as a CertID and a responder identifier use
+// it: over the BIT STRING's bytes.
+pub fn key_hash(h: OcspHash, key: AsnSubjectPublicKeyInfo) -> Bytes
+    digest(h, key.public_key.data)
+
+// The CertID of `cert`, issued by `issuer`.
+//
+// `cert_src` is the buffer `cert` was parsed from: the name hash is over
+// the bytes of the issuer name as the certificate carries them, and not
+// over a re-encoding of the parsed name.  The issuer's key is taken from
+// `issuer`.  Nothing checks that `issuer` is the certificate that signed
+// `cert`; `x509verify.verify_certificate` does.
+pub fn cert_id_for(h: OcspHash, cert_src: Bytes, cert: X509Cert, issuer: X509Cert) -> OcspCertId
+    let name = asn1read.span_bytes(cert_src, cert.issuer.span)
+    cert_id_from_parts(h, name, x509cert.public_key_of(issuer).public_key.data, cert.serial)
+
+// Whether two CertIDs name the same certificate under the same hash.
+pub fn cert_id_equal(a: OcspCertId, b: OcspCertId) -> Bool
+    hash_oid_text(a.hash) == hash_oid_text(b.hash)
+        and ocspext.same_bytes(a.issuer_name_hash, b.issuer_name_hash)
+        and ocspext.same_bytes(a.issuer_key_hash, b.issuer_key_hash)
+        and ocspext.same_bytes(a.serial, b.serial)
+
+// The dotted digits of a hash's identifier.
+fn hash_oid_text(h: OcspHash) -> Str
+    asn1oid.oid_text(hash_oid(h))
+
+// A CertID appended to a builder.
+fn put_cert_id(b: AsnBuilder, id: OcspCertId) -> Result<AsnBuilder, OcspError>
+    var x = ocspext.wr(asn1write.begin_sequence(b))!
+    x = ocspext.wr(asn1write.begin_sequence(x))!
+    x = ocspext.wr(asn1write.put_oid(x, hash_oid(id.hash)))!
+    x = ocspext.wr(asn1write.put_null(x))!
+    x = ocspext.wr(asn1write.end(x))!
+    x = ocspext.wr(asn1write.put_octet_string(x, id.issuer_name_hash))!
+    x = ocspext.wr(asn1write.put_octet_string(x, id.issuer_key_hash))!
+    x = ocspext.wr(asn1write.put_integer_bytes(x, id.serial))!
+    ocspext.wr(asn1write.end(x))
+
+// The DER of a CertID.
+pub fn encode_cert_id(id: OcspCertId) -> Result<Bytes, OcspError>
+    let b = put_cert_id(asn1write.builder(asn1write.build_limits()), id)!
+    ocspext.wr_bytes(asn1write.done(b))
+
+// The CertID at `off`.
+pub fn decode_cert_id_at(src: Bytes, off: Int, limits: AsnLimits) -> Result<OcspCertId, OcspError>
+    let kids = ocspext.members(src, off, limits, 4,
+                               ["hashAlgorithm", "issuerNameHash", "issuerKeyHash", "serialNumber"])!
+    let alg = ocspext.der(asn1pkix.algorithm_at(src, kids[0].off, limits))!
+    let h = hash_of_oid(alg.algorithm)!
+    Ok(OcspCertId {
+        hash: h,
+        issuer_name_hash: ocspext.der_bytes(asn1univ.octet_string_at(src, kids[1].off, limits))!,
+        issuer_key_hash: ocspext.der_bytes(asn1univ.octet_string_at(src, kids[2].off, limits))!,
+        serial: ocspext.der_bytes(asn1univ.integer_bytes_at(src, kids[3].off, limits))! })
+
+// A request read: the certificates it asks about and its nonce.
+pub struct OcspRequest
+    cert_ids: [OcspCertId]
+    // The nonce of the request extensions, if there is one.
+    nonce: ?Bytes
+    // Whether the request carries an optionalSignature.  This package
+    // does not check it.
+    signed: Bool
+
+// The DER of an OCSPRequest for `ids`, with `nonce` in a request
+// extension when there is one.
+//
+// A request asks about at least one certificate.  The version is left
+// out, which is v1, and so is the requestor's name.  The nonce is 1 to
+// 32 bytes.
+pub fn encode_request(ids: [OcspCertId], nonce: ?Bytes) -> Result<Bytes, OcspError>
+    if list.len(ids) == 0
+        return Err(OcspMissingField("requestList"))
+    var x = ocspext.wr(asn1write.begin_sequence(asn1write.builder(asn1write.build_limits())))!
+    x = ocspext.wr(asn1write.begin_sequence(x))!
+    x = ocspext.wr(asn1write.begin_sequence(x))!
+    for id in ids
+        x = ocspext.wr(asn1write.begin_sequence(x))!
+        x = put_cert_id(x, id)!
+        x = ocspext.wr(asn1write.end(x))!
+    x = ocspext.wr(asn1write.end(x))!
+    if let Some(n) = nonce
+        ocspext.check_nonce(n)!
+        let inner = ocspext.wr(asn1write.put_octet_string(asn1write.builder(asn1write.build_limits()), n))!
+        let value = ocspext.wr_bytes(asn1write.done(inner))!
+        x = ocspext.wr(asn1write.begin_explicit(x, 2))!
+        x = ocspext.wr(asn1write.begin_sequence(x))!
+        x = ocspext.wr(asn1write.begin_sequence(x))!
+        x = ocspext.wr(asn1write.put_oid(x, ocspoid.oid_ocsp_nonce()))!
+        x = ocspext.wr(asn1write.put_octet_string(x, value))!
+        x = ocspext.wr(asn1write.end(x))!
+        x = ocspext.wr(asn1write.end(x))!
+        x = ocspext.wr(asn1write.end(x))!
+    x = ocspext.wr(asn1write.end(x))!
+    x = ocspext.wr(asn1write.end(x))!
+    ocspext.wr_bytes(asn1write.done(x))
+
+// Read an OCSPRequest.
+pub fn parse_request(src: Bytes, limits: AsnLimits) -> Result<OcspRequest, OcspError>
+    ocspext.der(asn1read.read_document(src, limits))!
+    let outer = ocspext.members(src, 0, limits, 1, ["tbsRequest"])!
+    let parts = ocspext.members(src, outer[0].off, limits, 1, ["requestList"])!
+    var i = 0
+    // `[0] version` and `[1] requestorName`, both optional and both
+    // explicit, come before the list.
+    for _ in 0..2
+        if i < list.len(parts) and ocspext.context_number(src, parts[i].off, limits)! >= 0
+            if ocspext.context_number(src, parts[i].off, limits)! <= 1
+                i = i + 1
+    if i >= list.len(parts)
+        return Err(OcspMissingField("requestList"))
+    var ids: [OcspCertId] = []
+    for r in ocspext.members(src, parts[i].off, limits, 0, [])!
+        let req = ocspext.members(src, r.off, limits, 1, ["reqCert"])!
+        list.push(ids, decode_cert_id_at(src, req[0].off, limits)!)
+    if list.len(ids) == 0
+        return Err(OcspMissingField("request"))
+    var nonce: ?Bytes = None
+    if i + 1 < list.len(parts) and ocspext.context_number(src, parts[i + 1].off, limits)! == 2
+        ocspext.der(asn1read.explicit_at(src, parts[i + 1].off, 2, limits))!
+        let inner = ocspext.der(asn1read.expect_context_at(src, parts[i + 1].off, 2, limits))!
+        nonce = ocspext.nonce_of(ocspext.extensions_at(src, inner.off, limits)!, limits)!
+    Ok(OcspRequest { cert_ids: ids, nonce: nonce, signed: list.len(outer) > 1 })

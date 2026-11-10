@@ -1,0 +1,482 @@
+// ocsp_ec_tests.nv — responses an OpenSSL responder gave for a small P-256
+// certification authority: good, revoked and unknown; signed by the CA, by
+// a delegated responder and by a stranger; with and without a nonce.
+//
+// WHERE THE BYTES CAME FROM.  They were made on 2026-11-10 with OpenSSL
+// 3.0.13 and are fixed here.  A CA key (prime256v1) signed a self-signed CA
+// certificate, two end-entity certificates (serial 0x1001, listed as valid in
+// the index, and 0x1002, listed as revoked on 2026-11-09 12:00:00Z with
+// keyCompromise) and a responder certificate (serial 0x2001, extended key
+// usage OCSPSigning).  Requests were made with
+//
+//   openssl ocsp -sha1 -issuer ca.pem -cert good.pem -reqout good_nonce.req
+//
+// and answered with
+//
+//   openssl ocsp -index index.txt -CA ca.pem -rsigner <signer>.pem -rkey <signer>.key
+//        -reqin <request> -respout <response> -ndays 7
+//
+// Every response was produced at 2026-11-10 05:53:00Z and is good until
+// 2026-11-17 05:53:00Z.  `-resp_key_id` made the one that names its
+// responder by key hash, and `-resp_no_certs` the one that leaves the
+// responder certificate out.
+
+use std.test
+use std.bytes
+use std.str
+use asn1read
+use civil
+use x509cert
+use x509verify
+use ocsperr
+use ocspreq
+use ocspresp
+use ocspcheck
+use ocspsig
+
+fn bx(hex: Str) -> Bytes
+    bytes.from_hex(hex) ?? bytes.zeros(0)
+
+fn limits() -> AsnLimits
+    asn1read.default_limits()
+
+fn at(y: Int, mo: Int, d: Int, h: Int, mi: Int, s: Int) -> CivilDateTime
+    match civil.date(y, mo, d)
+        Err(_) => civil.datetime(civil.date_from_epoch_day(0), civil.midnight())
+        Ok(day) =>
+            match civil.time_of(h, mi, s, 0)
+                Err(_) => civil.datetime(civil.date_from_epoch_day(0), civil.midnight())
+                Ok(t)  => civil.datetime(day, t)
+
+// A moment during the week the responses are good.
+fn now() -> CivilDateTime
+    at(2026, 11, 11, 12, 0, 0)
+
+fn cert(hex: Str) -> X509Cert
+    match x509cert.parse(bx(hex), limits())
+        Ok(c)  => c
+        Err(_) => cert(ca_hex())
+
+fn id_of(h: OcspHash, hex: Str) -> OcspCertId
+    ocspreq.cert_id_for(h, bx(hex), cert(hex), cert(ca_hex()))
+
+fn response(hex: Str) -> OcspResponse
+    match ocspresp.parse_response(bx(hex), limits())
+        Ok(r)  => r
+        Err(_) => OcspResponse { status: OcspStatusInternalError, basic: None }
+
+// The whole check of response `hex` about certificate `cert_hex`.
+fn run(hex: Str, cert_hex: Str, nonce: ?Bytes) -> Result<OcspSingleResponse, OcspError>
+    ocspcheck.check(ocspsig.verifier(), bx(ca_hex()), cert(ca_hex()), bx(hex), response(hex),
+                    id_of(OcspSha1, cert_hex), nonce, now(), ocspcheck.default_policy())
+
+// The words of what a check answered.
+fn said(r: Result<OcspSingleResponse, OcspError>) -> Str
+    match r
+        Ok(s)  => ocspresp.cert_status_name(s.status)
+        Err(e) => e.message()
+
+// The basic response inside a successful one.
+fn basic_of(hex: Str) -> OcspBasicResponse
+    match response(hex).basic
+        Some(b) => b
+        None    => basic_of(response_good_hex())
+
+// A nonce verdict as a word.
+fn nonce_word(n: OcspNonceCheck) -> Str
+    match n
+        OcspNonceAbsent      => "absent"
+        OcspNonceMatched     => "matched"
+        OcspNonceMissing     => "missing"
+        OcspNonceDiffers     => "differs"
+        OcspNonceUnsolicited => "unsolicited"
+
+fn nonce_bytes() -> Bytes
+    bx("d1e8f0028016e7b3b8362eb169fbcaf7")
+
+@test
+fn test_the_ca_signs_a_good_answer() [io]
+    test.assert_eq(said(run(response_good_hex(), good_hex(), None)), "good")
+
+    test.case("the signature is ECDSA with SHA-256, checked by p256-nv")
+    let b = basic_of(response_good_hex())
+    test.assert_eq(x509verify.algorithm_name(b.signature_algorithm), "ecdsa-with-SHA256")
+
+    test.case("the responder is named by name, and it is the CA")
+    match b.responder
+        OcspByName(n) => test.assert(ocspcheck.names_certificate(bx(response_good_hex()), b.responder, bx(ca_hex()), cert(ca_hex())))
+        _             => test.fail("OpenSSL names its responder by default")
+
+    test.case("a response that names its responder by key hash is checked the same way")
+    test.assert_eq(said(run(response_bykey_hex(), good_hex(), Some(nonce_bytes()))), "good")
+    match basic_of(response_bykey_hex()).responder
+        OcspByKey(h) => test.assert_eq(bytes.len(h), 20)
+        _            => test.fail("-resp_key_id names the key")
+
+@test
+fn test_the_answers_good_revoked_and_unknown() [io]
+    test.assert_eq(said(run(response_revoked_hex(), revoked_hex(), None)), "revoked, keyCompromise")
+    match run(response_revoked_hex(), revoked_hex(), None)
+        Ok(s)  =>
+            match s.status
+                OcspRevoked(when, reason) =>
+                    test.assert_eq(ocspcheck.seconds_of(when), ocspcheck.seconds_of(at(2026, 11, 9, 12, 0, 0)))
+                    test.assert_eq(reason, 1)
+                _ => test.fail("revoked")
+        Err(e) => test.fail(e.message())
+
+    test.case("a serial the index does not list is unknown, not good")
+    let unknown = OcspCertId { hash: OcspSha1, issuer_name_hash: id_of(OcspSha1, good_hex()).issuer_name_hash,
+                               issuer_key_hash: id_of(OcspSha1, good_hex()).issuer_key_hash, serial: bx("3000") }
+    match ocspcheck.check(ocspsig.verifier(), bx(ca_hex()), cert(ca_hex()), bx(response_unknown_hex()),
+                          response(response_unknown_hex()), unknown, None, now(), ocspcheck.default_policy())
+        Ok(s)  => test.assert_eq(ocspresp.cert_status_name(s.status), "unknown")
+        Err(e) => test.fail(e.message())
+
+    test.case("the response about one certificate does not answer for another")
+    test.assert_eq(said(run(response_good_hex(), revoked_hex(), None)), "the response has no answer for this certificate")
+
+@test
+fn test_requests_agree_with_openssl() [io]
+    let id = id_of(OcspSha1, good_hex())
+
+    test.case("the request without a nonce is the same bytes")
+    match ocspreq.encode_request([id], None)
+        Ok(der) => test.assert_eq(bytes.to_hex(der), request_plain_hex())
+        Err(e)  => test.fail(e.message())
+
+    test.case("the request with a nonce is the same bytes")
+    match ocspreq.encode_request([id], Some(nonce_bytes()))
+        Ok(der) => test.assert_eq(bytes.to_hex(der), request_nonce_hex())
+        Err(e)  => test.fail(e.message())
+
+    test.case("and each reads back, nonce included")
+    match ocspreq.parse_request(bx(request_nonce_hex()), limits())
+        Ok(q)  =>
+            test.assert(ocspreq.cert_id_equal(q.cert_ids[0], id))
+            match q.nonce
+                Some(n) => test.assert_eq(bytes.to_hex(n), bytes.to_hex(nonce_bytes()))
+                None    => test.fail("the nonce is in the request")
+        Err(e) => test.fail(e.message())
+    match ocspreq.parse_request(bx(request_revoked_hex()), limits())
+        Ok(q)  => test.assert(ocspreq.cert_id_equal(q.cert_ids[0], id_of(OcspSha1, revoked_hex())))
+        Err(e) => test.fail(e.message())
+    match ocspreq.parse_request(bx(request_unknown_hex()), limits())
+        Ok(q)  => test.assert_eq(bytes.to_hex(q.cert_ids[0].serial), "3000")
+        Err(e) => test.fail(e.message())
+
+    test.case("a request for two certificates lists both, in order")
+    match ocspreq.encode_request([id, id_of(OcspSha1, revoked_hex())], None)
+        Ok(der) =>
+            match ocspreq.parse_request(der, limits())
+                Ok(q)  =>
+                    test.assert_eq(list.len(q.cert_ids), 2)
+                    test.assert_eq(bytes.to_hex(q.cert_ids[1].serial), "1002")
+                Err(e) => test.fail(e.message())
+        Err(e)  => test.fail(e.message())
+
+    test.case("a CertID with SHA-256 round trips")
+    let long = id_of(OcspSha256, good_hex())
+    test.assert_eq(bytes.len(long.issuer_name_hash), 32)
+    match ocspreq.encode_cert_id(long)
+        Ok(der) =>
+            match ocspreq.decode_cert_id_at(der, 0, limits())
+                Ok(back) => test.assert(ocspreq.cert_id_equal(back, long))
+                Err(e)   => test.fail(e.message())
+        Err(e)  => test.fail(e.message())
+    test.assert(not ocspreq.cert_id_equal(long, id))
+
+@test
+fn test_the_nonce_must_come_back() [io]
+    test.case("a request with a nonce, a response that echoes it")
+    test.assert_eq(said(run(response_nonce_hex(), good_hex(), Some(nonce_bytes()))), "good")
+    test.assert_eq(nonce_word(ocspcheck.nonce_check(Some(nonce_bytes()), basic_of(response_nonce_hex()))), "matched")
+
+    test.case("a different nonce")
+    test.assert_eq(said(run(response_nonce_hex(), good_hex(), Some(bx("00")))), "nonce: the response carries a different nonce")
+
+    test.case("a nonce asked for and not returned")
+    test.assert_eq(said(run(response_good_hex(), good_hex(), Some(nonce_bytes()))), "nonce: the request carried a nonce and the response carries none")
+
+    test.case("a nonce returned that was not asked for")
+    test.assert_eq(said(run(response_nonce_hex(), good_hex(), None)), "nonce: the response carries a nonce that was not asked for")
+
+    test.case("no nonce either way")
+    test.assert_eq(nonce_word(ocspcheck.nonce_check(None, basic_of(response_good_hex()))), "absent")
+    test.assert_eq(nonce_word(ocspcheck.nonce_check(None, basic_of(response_nonce_hex()))), "unsolicited")
+    test.assert_eq(nonce_word(ocspcheck.nonce_check(Some(nonce_bytes()), basic_of(response_good_hex()))), "missing")
+    test.assert_eq(nonce_word(ocspcheck.nonce_check(Some(bx("00")), basic_of(response_nonce_hex()))), "differs")
+
+@test
+fn test_a_delegated_responder_must_be_authorised() [io]
+    test.case("a responder the CA issued, with the OCSPSigning purpose, is accepted")
+    test.assert_eq(said(run(response_delegated_hex(), good_hex(), None)), "good")
+    test.assert_eq(list.len(basic_of(response_delegated_hex()).certs), 1)
+
+    test.case("its certificate is not valid in 2030")
+    let late = at(2030, 1, 1, 0, 0, 0)
+    match ocspcheck.check(ocspsig.verifier(), bx(ca_hex()), cert(ca_hex()), bx(response_delegated_hex()),
+                          response(response_delegated_hex()), id_of(OcspSha1, good_hex()), None, late, ocspcheck.default_policy())
+        Err(OcspResponderNotAuthorized(w)) => test.assert_eq(w, "the responder certificate is not valid at this time")
+        _                                  => test.fail("an expired responder is not authorised")
+
+    test.case("a responder certificate without the OCSPSigning purpose")
+    test.assert_eq(said(run(response_noeku_hex(), good_hex(), None)), "the signer is not authorized: the responder certificate lacks the OCSP signing purpose")
+
+    test.case("a certificate the CA did not issue")
+    test.assert_eq(said(run(response_stranger_hex(), good_hex(), None)), "the signer is not authorized: the issuer did not sign the responder certificate")
+
+    test.case("a response that does not carry the responder's certificate")
+    test.assert_eq(said(run(response_nocerts_hex(), good_hex(), None)), "the signer is not authorized: the signer is neither the issuer nor a certificate in the response")
+
+    test.case("the verifier is consulted for the responder's certificate too")
+    match ocspcheck.check(x509verify.no_verifier(), bx(ca_hex()), cert(ca_hex()), bx(response_delegated_hex()),
+                          response(response_delegated_hex()), id_of(OcspSha1, good_hex()), None, now(), ocspcheck.default_policy())
+        Err(OcspSignatureUncheckable(a)) => test.assert_eq(a, "ecdsa-with-SHA256")
+        _                                => test.fail("no verifier, no verdict")
+
+@test
+fn test_a_damaged_response_does_not_verify() [io]
+    // The seconds of producedAt and thisUpdate, 05:53:00Z, become 05:53:01Z.
+    let tampered = str.replace(response_good_hex(), "353330305a", "353330315a")
+    match ocspresp.parse_response(bx(tampered), limits())
+        Err(_) => test.fail("the edit leaves a response")
+        Ok(r)  =>
+            match ocspcheck.check(ocspsig.verifier(), bx(ca_hex()), cert(ca_hex()), bx(tampered), r,
+                                  id_of(OcspSha1, good_hex()), None, now(), ocspcheck.default_policy())
+                Err(OcspSignatureBad) => test.assert(true)
+                _                     => test.fail("an altered signature must not verify")
+
+    test.case("a response signed by one CA is not accepted for another issuer")
+    let stranger_issuer = cert(stranger_hex())
+    match ocspcheck.check(ocspsig.verifier(), bx(stranger_hex()), stranger_issuer, bx(response_good_hex()),
+                          response(response_good_hex()), id_of(OcspSha1, good_hex()), None, now(), ocspcheck.default_policy())
+        Err(OcspResponderNotAuthorized(_)) => test.assert(true)
+        _                                  => test.fail("the CA is not this issuer")
+
+// The CA certificate (self-signed, P-256).
+fn ca_hex() -> Str
+    "308201993082013fa003020102021469a90778939bddbaa6e50552474af9a5d68eacbd300a06082a8648ce3d040302301a31" +
+        "18301606035504030c0f6f6373702d6e762074657374204341301e170d3236313131303035353235395a170d333631313037" +
+        "3035353235395a301a3118301606035504030c0f6f6373702d6e7620746573742043413059301306072a8648ce3d02010608" +
+        "2a8648ce3d03010703420004ab2515bbae4fa4685a300ebec509d8e11433ee3f7429576f60066186e8d733e889df1884b981" +
+        "b58aeb045cb3b7ff3c7eb967aba48589cdaea697ed0bf43ea7f8a3633061301d0603551d0e041604147bf79b59326860c4b9" +
+        "ca409f91d498b275db93a1301f0603551d230418301680147bf79b59326860c4b9ca409f91d498b275db93a1300f0603551d" +
+        "130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d0403020348003045022051d9a558" +
+        "601cbf4a471f3cfe074408e6cd19929fad9218e2b8126e8a0fec6537022100ba7b6516a886890b7e591d83ca76f508a8de0c" +
+        "2a6dc8c606b3ad7178d47b0492"
+
+// The certificate with serial 0x1001, which the index lists as valid.
+fn good_hex() -> Str
+    "3082016b30820111a00302010202021001300a06082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e7620" +
+        "74657374204341301e170d3236313131303035353330305a170d3237313131303035353330305a3014311230100603550403" +
+        "0c09676f6f642e746573743059301306072a8648ce3d020106082a8648ce3d03010703420004ee3e3776e893f7c8db3a4f19" +
+        "b09b13f49d628fc3e5573a57ab3239e2ecd8e34b45d8adc06168bd109f6afc754a00d6484bbc0acf817d604192a9f6593a6d" +
+        "053ba34d304b30090603551d1304023000301d0603551d0e041604142feed06ed18b17f07b29c2f4cd868860b49350a2301f" +
+        "0603551d230418301680147bf79b59326860c4b9ca409f91d498b275db93a1300a06082a8648ce3d04030203480030450221" +
+        "008df6eed46f3722ac1124d32940dc22866e61b2e1699ad89af5f7a551529b92ae022073327023e219790aa03591bd908fdf" +
+        "0890347a285de1a23ba4469107fd5d92d5"
+
+// The certificate with serial 0x1002, which the index lists as revoked.
+fn revoked_hex() -> Str
+    "3082016e30820114a00302010202021002300a06082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e7620" +
+        "74657374204341301e170d3236313131303035353330305a170d3237313131303035353330305a3017311530130603550403" +
+        "0c0c7265766f6b65642e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000412ad4a93f29a2cba7e" +
+        "746bee7c05610acea531885841c7b2f81512f3e910369a2a2e4081c7a39023d8a79838cee3eab709e4c6fae826105b43edec" +
+        "3be24698e1a34d304b30090603551d1304023000301d0603551d0e04160414b82d02bd302d0af66d7408d7e493e0322b1d64" +
+        "a0301f0603551d230418301680147bf79b59326860c4b9ca409f91d498b275db93a1300a06082a8648ce3d04030203480030" +
+        "45022100e29605bb73dc3acf34397cb158ceadf354693133130d198c0d8d79d762793dad02200cc9d38530ff944e2ad247e4" +
+        "8e5031aafd52762f1a4965077d71390698acf253"
+
+// The delegated responder certificate: issued by the CA, extended key usage OCSPSigning.
+fn responder_hex() -> Str
+    "3082018e30820133a00302010202022001300a06082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e7620" +
+        "74657374204341301e170d3236313131303035353330305a170d3237313131303035353330305a3021311f301d0603550403" +
+        "0c166f6373702d6e76207465737420726573706f6e6465723059301306072a8648ce3d020106082a8648ce3d030107034200" +
+        "0402022753bcee23bfdb75b2a7dc7e64e4515f1afe642e0944dbe26181f4933d2b4e93343dc5a2f2732f440eb438e58de468" +
+        "27606f46e84de26ccf050028488c6da362306030090603551d130402300030130603551d25040c300a06082b060105050703" +
+        "09301d0603551d0e04160414587426eaf99b2c962451179c42bd0866a26aa400301f0603551d230418301680147bf79b5932" +
+        "6860c4b9ca409f91d498b275db93a1300a06082a8648ce3d0403020349003046022100b737e487d3ebdc7eb900258668a26a" +
+        "284fbbf28bf6782cb20bead77a2ddfb1d2022100ec64ba317b093dbd98f4adefa59b35713d763cd3c0b81a8e34373905a8b7" +
+        "a2cd"
+
+// A self-signed certificate with the OCSPSigning purpose that the CA never issued.
+fn stranger_hex() -> Str
+    "3082019030820136a00302010202146e5608c25401b85e66526d4966f655f83cf34877300a06082a8648ce3d040302301331" +
+        "11300f06035504030c08737472616e676572301e170d3236313131303035353330305a170d3237313131303035353330305a" +
+        "30133111300f06035504030c08737472616e6765723059301306072a8648ce3d020106082a8648ce3d03010703420004c5c0" +
+        "66569509ad9a0fa425f040ecbdb84cae3fa7821186ce2bf1122566f7d7d192d8590a2bb3a70056f0ba343ad03deb119c3f3f" +
+        "51d4b6524422a58b888901f9a3683066301d0603551d0e0416041468b9f3a98d70d561d37ffcebe945b2f4f4c75e1c301f06" +
+        "03551d2304183016801468b9f3a98d70d561d37ffcebe945b2f4f4c75e1c300f0603551d130101ff040530030101ff301306" +
+        "03551d25040c300a06082b06010505070309300a06082a8648ce3d04030203480030450220405220de1dfb438f665d3e375b" +
+        "75f4705da64c3aa5af89a6434175798eeae568022100e77d736c4cb61031281a4bb7b38e31679c5692568760a13abc65aff8" +
+        "591e3292"
+
+// A request for 0x1001 with a 16-byte nonce (openssl ocsp -sha1).
+fn request_nonce_hex() -> Str
+    "30683066303f303d303b300906052b0e03021a05000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b5932" +
+        "6860c4b9ca409f91d498b275db93a102021001a2233021301f06092b060105050730010204120410d1e8f0028016e7b3b836" +
+        "2eb169fbcaf7"
+
+// A request for 0x1001 with no nonce.
+fn request_plain_hex() -> Str
+    "30433041303f303d303b300906052b0e03021a05000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b5932" +
+        "6860c4b9ca409f91d498b275db93a102021001"
+
+// A request for 0x1002 with no nonce.
+fn request_revoked_hex() -> Str
+    "30433041303f303d303b300906052b0e03021a05000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b5932" +
+        "6860c4b9ca409f91d498b275db93a102021002"
+
+// A request for serial 0x3000, which the index does not list.
+fn request_unknown_hex() -> Str
+    "30433041303f303d303b300906052b0e03021a05000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b5932" +
+        "6860c4b9ca409f91d498b275db93a102023000"
+
+// The CA answers the request with the nonce: good, responder named by name, nonce echoed.
+fn response_nonce_hex() -> Str
+    "308202d70a0100a08202d0308202cc06092b0601050507300101048202bd308202b93081bba11c301a311830160603550403" +
+        "0c0f6f6373702d6e762074657374204341180f32303236313131303035353330305a30653063303b300906052b0e03021a05" +
+        "000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b59326860c4b9ca409f91d498b275db93a10202100180" +
+        "00180f32303236313131303035353330305aa011180f32303236313131373035353330305aa1233021301f06092b06010505" +
+        "0730010204120410d1e8f0028016e7b3b8362eb169fbcaf7300a06082a8648ce3d040302034800304502210094473a18ab9e" +
+        "ef765869820c3acf7c8c13903fd88984ca134ede8dafaa37e28702207074dd7cdd4cd71fd648cb64f802d1bef9400491fc2c" +
+        "ee6b77e652a4afae3559a08201a13082019d308201993082013fa003020102021469a90778939bddbaa6e50552474af9a5d6" +
+        "8eacbd300a06082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e762074657374204341301e170d323631" +
+        "3131303035353235395a170d3336313130373035353235395a301a3118301606035504030c0f6f6373702d6e762074657374" +
+        "2043413059301306072a8648ce3d020106082a8648ce3d03010703420004ab2515bbae4fa4685a300ebec509d8e11433ee3f" +
+        "7429576f60066186e8d733e889df1884b981b58aeb045cb3b7ff3c7eb967aba48589cdaea697ed0bf43ea7f8a3633061301d" +
+        "0603551d0e041604147bf79b59326860c4b9ca409f91d498b275db93a1301f0603551d230418301680147bf79b59326860c4" +
+        "b9ca409f91d498b275db93a1300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a" +
+        "8648ce3d0403020348003045022051d9a558601cbf4a471f3cfe074408e6cd19929fad9218e2b8126e8a0fec6537022100ba" +
+        "7b6516a886890b7e591d83ca76f508a8de0c2a6dc8c606b3ad7178d47b0492"
+
+// The CA answers for 0x1001: good.
+fn response_good_hex() -> Str
+    "308202b20a0100a08202ab308202a706092b06010505073001010482029830820294308196a11c301a311830160603550403" +
+        "0c0f6f6373702d6e762074657374204341180f32303236313131303035353330305a30653063303b300906052b0e03021a05" +
+        "000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b59326860c4b9ca409f91d498b275db93a10202100180" +
+        "00180f32303236313131303035353330305aa011180f32303236313131373035353330305a300a06082a8648ce3d04030203" +
+        "48003045022100b41248ed541c913b61b16fa8fbbbfd5bf54d8b68c7e5bf514cb0c9dd95aef36a022055faed4d8e635c9437" +
+        "387a958c73d9fd69b02b9643a19c5a95dc0f3f27da747ca08201a13082019d308201993082013fa003020102021469a90778" +
+        "939bddbaa6e50552474af9a5d68eacbd300a06082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e762074" +
+        "657374204341301e170d3236313131303035353235395a170d3336313130373035353235395a301a3118301606035504030c" +
+        "0f6f6373702d6e7620746573742043413059301306072a8648ce3d020106082a8648ce3d03010703420004ab2515bbae4fa4" +
+        "685a300ebec509d8e11433ee3f7429576f60066186e8d733e889df1884b981b58aeb045cb3b7ff3c7eb967aba48589cdaea6" +
+        "97ed0bf43ea7f8a3633061301d0603551d0e041604147bf79b59326860c4b9ca409f91d498b275db93a1301f0603551d2304" +
+        "18301680147bf79b59326860c4b9ca409f91d498b275db93a1300f0603551d130101ff040530030101ff300e0603551d0f01" +
+        "01ff040403020106300a06082a8648ce3d0403020348003045022051d9a558601cbf4a471f3cfe074408e6cd19929fad9218" +
+        "e2b8126e8a0fec6537022100ba7b6516a886890b7e591d83ca76f508a8de0c2a6dc8c606b3ad7178d47b0492"
+
+// The CA answers for 0x1002: revoked on 2026-11-09 12:00:00Z, keyCompromise.
+fn response_revoked_hex() -> Str
+    "308202c80a0100a08202c1308202bd06092b0601050507300101048202ae308202aa3081aca11c301a311830160603550403" +
+        "0c0f6f6373702d6e762074657374204341180f32303236313131303035353330305a307b3079303b300906052b0e03021a05" +
+        "000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b59326860c4b9ca409f91d498b275db93a102021002a1" +
+        "16180f32303236313130393132303030305aa0030a0101180f32303236313131303035353330305aa011180f323032363131" +
+        "31373035353330305a300a06082a8648ce3d040302034800304502207dbf85dbffda1ec67bbbe769f1388360546f3a22f8cb" +
+        "a13048ee035dec23132e022100a5fd4d75287459d8f054a8a7c1c4338d7fbfd242fff7a35ba6a9121be4020a06a08201a130" +
+        "82019d308201993082013fa003020102021469a90778939bddbaa6e50552474af9a5d68eacbd300a06082a8648ce3d040302" +
+        "301a3118301606035504030c0f6f6373702d6e762074657374204341301e170d3236313131303035353235395a170d333631" +
+        "3130373035353235395a301a3118301606035504030c0f6f6373702d6e7620746573742043413059301306072a8648ce3d02" +
+        "0106082a8648ce3d03010703420004ab2515bbae4fa4685a300ebec509d8e11433ee3f7429576f60066186e8d733e889df18" +
+        "84b981b58aeb045cb3b7ff3c7eb967aba48589cdaea697ed0bf43ea7f8a3633061301d0603551d0e041604147bf79b593268" +
+        "60c4b9ca409f91d498b275db93a1301f0603551d230418301680147bf79b59326860c4b9ca409f91d498b275db93a1300f06" +
+        "03551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d0403020348003045022051" +
+        "d9a558601cbf4a471f3cfe074408e6cd19929fad9218e2b8126e8a0fec6537022100ba7b6516a886890b7e591d83ca76f508" +
+        "a8de0c2a6dc8c606b3ad7178d47b0492"
+
+// The CA answers for 0x3000: unknown.
+fn response_unknown_hex() -> Str
+    "308202b20a0100a08202ab308202a706092b06010505073001010482029830820294308196a11c301a311830160603550403" +
+        "0c0f6f6373702d6e762074657374204341180f32303236313131303035353334395a30653063303b300906052b0e03021a05" +
+        "000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b59326860c4b9ca409f91d498b275db93a10202300082" +
+        "00180f32303236313131303035353334395aa011180f32303236313131373035353334395a300a06082a8648ce3d04030203" +
+        "4800304502206f31c61cbba09484fd1c1546e5f4f6f563774f0ba661e8e6c1dc25425bcd5641022100d5ef95951dc6cfe4e9" +
+        "4441ea93e475f171f59545cdbf234cc0e24abc3b587111a08201a13082019d308201993082013fa003020102021469a90778" +
+        "939bddbaa6e50552474af9a5d68eacbd300a06082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e762074" +
+        "657374204341301e170d3236313131303035353235395a170d3336313130373035353235395a301a3118301606035504030c" +
+        "0f6f6373702d6e7620746573742043413059301306072a8648ce3d020106082a8648ce3d03010703420004ab2515bbae4fa4" +
+        "685a300ebec509d8e11433ee3f7429576f60066186e8d733e889df1884b981b58aeb045cb3b7ff3c7eb967aba48589cdaea6" +
+        "97ed0bf43ea7f8a3633061301d0603551d0e041604147bf79b59326860c4b9ca409f91d498b275db93a1301f0603551d2304" +
+        "18301680147bf79b59326860c4b9ca409f91d498b275db93a1300f0603551d130101ff040530030101ff300e0603551d0f01" +
+        "01ff040403020106300a06082a8648ce3d0403020348003045022051d9a558601cbf4a471f3cfe074408e6cd19929fad9218" +
+        "e2b8126e8a0fec6537022100ba7b6516a886890b7e591d83ca76f508a8de0c2a6dc8c606b3ad7178d47b0492"
+
+// The responder certificate signs, and the response carries it.
+fn response_delegated_hex() -> Str
+    "308202ad0a0100a08202a6308202a206092b0601050507300101048202933082028f30819da1233021311f301d0603550403" +
+        "0c166f6373702d6e76207465737420726573706f6e646572180f32303236313131303035353330305a30653063303b300906" +
+        "052b0e03021a05000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b59326860c4b9ca409f91d498b275db" +
+        "93a1020210018000180f32303236313131303035353330305aa011180f32303236313131373035353330305a300a06082a86" +
+        "48ce3d040302034700304402207a73207e79b69ca019be747d50fbb3092ffc04705a39856680f9808d3545b88602207b3178" +
+        "b930df101cf866d92c3c3d6bd494a4e057327eec3fccc9dbc6e626573ba0820196308201923082018e30820133a003020102" +
+        "02022001300a06082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e762074657374204341301e170d3236" +
+        "313131303035353330305a170d3237313131303035353330305a3021311f301d06035504030c166f6373702d6e7620746573" +
+        "7420726573706f6e6465723059301306072a8648ce3d020106082a8648ce3d0301070342000402022753bcee23bfdb75b2a7" +
+        "dc7e64e4515f1afe642e0944dbe26181f4933d2b4e93343dc5a2f2732f440eb438e58de46827606f46e84de26ccf05002848" +
+        "8c6da362306030090603551d130402300030130603551d25040c300a06082b06010505070309301d0603551d0e0416041458" +
+        "7426eaf99b2c962451179c42bd0866a26aa400301f0603551d230418301680147bf79b59326860c4b9ca409f91d498b275db" +
+        "93a1300a06082a8648ce3d0403020349003046022100b737e487d3ebdc7eb900258668a26a284fbbf28bf6782cb20bead77a" +
+        "2ddfb1d2022100ec64ba317b093dbd98f4adefa59b35713d763cd3c0b81a8e34373905a8b7a2cd"
+
+// A stranger signs, and the response carries its certificate.
+fn response_stranger_hex() -> Str
+    "308202a10a0100a082029a3082029606092b0601050507300101048202873082028330818fa11530133111300f0603550403" +
+        "0c08737472616e676572180f32303236313131303035353330305a30653063303b300906052b0e03021a05000414ea75e910" +
+        "13c450afc807ef7ae44c5edf39f5b45804147bf79b59326860c4b9ca409f91d498b275db93a1020210018000180f32303236" +
+        "313131303035353330305aa011180f32303236313131373035353330305a300a06082a8648ce3d0403020347003044022009" +
+        "70afabf8e61a4d92d2938e61852a41aee7f725cd8fea93c8cce013949186bd022042d414bfcccbbdc6aa73b936ec69e930c1" +
+        "fc0c8b147d31f907f4e1f0527daf51a0820198308201943082019030820136a00302010202146e5608c25401b85e66526d49" +
+        "66f655f83cf34877300a06082a8648ce3d04030230133111300f06035504030c08737472616e676572301e170d3236313131" +
+        "303035353330305a170d3237313131303035353330305a30133111300f06035504030c08737472616e676572305930130607" +
+        "2a8648ce3d020106082a8648ce3d03010703420004c5c066569509ad9a0fa425f040ecbdb84cae3fa7821186ce2bf1122566" +
+        "f7d7d192d8590a2bb3a70056f0ba343ad03deb119c3f3f51d4b6524422a58b888901f9a3683066301d0603551d0e04160414" +
+        "68b9f3a98d70d561d37ffcebe945b2f4f4c75e1c301f0603551d2304183016801468b9f3a98d70d561d37ffcebe945b2f4f4" +
+        "c75e1c300f0603551d130101ff040530030101ff30130603551d25040c300a06082b06010505070309300a06082a8648ce3d" +
+        "04030203480030450220405220de1dfb438f665d3e375b75f4705da64c3aa5af89a6434175798eeae568022100e77d736c4c" +
+        "b61031281a4bb7b38e31679c5692568760a13abc65aff8591e3292"
+
+// The responder certificate signs, and the response leaves it out.
+fn response_nocerts_hex() -> Str
+    "308201130a0100a082010c3082010806092b06010505073001010481fa3081f730819da1233021311f301d06035504030c16" +
+        "6f6373702d6e76207465737420726573706f6e646572180f32303236313131303035353432305a30653063303b300906052b" +
+        "0e03021a05000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b59326860c4b9ca409f91d498b275db93a1" +
+        "020210018000180f32303236313131303035353432305aa011180f32303236313131373035353432305a300a06082a8648ce" +
+        "3d0403020349003046022100e6ed186dcfa329286a13369a2319a4a4b9293120a5eb8d86c8067ffce930cc9d022100bb765b" +
+        "2f295276dd5bbefad64168d3b94935ade3ebc6b968faef9e7efea4c06d"
+
+// A responder certificate the CA issued without the OCSPSigning purpose signs.
+fn response_noeku_hex() -> Str
+    "308202ad0a0100a08202a6308202a206092b0601050507300101048202933082028f3081a8a12e302c312a30280603550403" +
+        "0c216f6373702d6e7620726573706f6e64657220776974686f757420707572706f7365180f32303236313131303035353432" +
+        "305a30653063303b300906052b0e03021a05000414ea75e91013c450afc807ef7ae44c5edf39f5b45804147bf79b59326860" +
+        "c4b9ca409f91d498b275db93a1020210018000180f32303236313131303035353432305aa011180f32303236313131373035" +
+        "353432305a300a06082a8648ce3d040302034700304402205afbca54351c5f87cee240c9c9968076f7cebb29e6fb937c5e3e" +
+        "5c386d3d9f4802203fdc197d161c14f37af00f93e9343cd07cc6eb3be53f27b86288d311277076dda082018b308201873082" +
+        "018330820129a00302010202022002300a06082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e76207465" +
+        "7374204341301e170d3236313131303035353432305a170d3237313131303035353432305a302c312a302806035504030c21" +
+        "6f6373702d6e7620726573706f6e64657220776974686f757420707572706f73653059301306072a8648ce3d020106082a86" +
+        "48ce3d030107034200049bde25245049df893f31e1a2c3482b0af261d737c0bc1351bfeb1f231549c7ffd43b679e99470a6c" +
+        "2ac6f647856b933d011b2a2c263b78d6d629e19ddc2c0393a34d304b30090603551d1304023000301d0603551d0e04160414" +
+        "adef20cffc0933d08bad6aeee9bc5c5918258248301f0603551d230418301680147bf79b59326860c4b9ca409f91d498b275" +
+        "db93a1300a06082a8648ce3d0403020348003045022100d7a0021685a57b79b41fda1f75e6a57e5eb04dde505c14a654787d" +
+        "2f56741c43022053c058ec3e56f5e4228153e6c6fb27873feb6ef167350f5106f37c5ded39ea21"
+
+// The CA answers with the responder identified by key hash.
+fn response_bykey_hex() -> Str
+    "308202d10a0100a08202ca308202c606092b0601050507300101048202b7308202b33081b5a21604147bf79b59326860c4b9" +
+        "ca409f91d498b275db93a1180f32303236313131303035353330385a30653063303b300906052b0e03021a05000414ea75e9" +
+        "1013c450afc807ef7ae44c5edf39f5b45804147bf79b59326860c4b9ca409f91d498b275db93a1020210018000180f323032" +
+        "36313131303035353330385aa011180f32303236313131373035353330385aa1233021301f06092b06010505073001020412" +
+        "0410d1e8f0028016e7b3b8362eb169fbcaf7300a06082a8648ce3d04030203480030450221008eda6233136097ee6fd7d07b" +
+        "88b2293d4c8deb75808d95151178d07ab77a893902200dd09a489195475ea88d427bae922382372d9662a0806440b4eb0ee0" +
+        "0cc05f88a08201a13082019d308201993082013fa003020102021469a90778939bddbaa6e50552474af9a5d68eacbd300a06" +
+        "082a8648ce3d040302301a3118301606035504030c0f6f6373702d6e762074657374204341301e170d323631313130303535" +
+        "3235395a170d3336313130373035353235395a301a3118301606035504030c0f6f6373702d6e762074657374204341305930" +
+        "1306072a8648ce3d020106082a8648ce3d03010703420004ab2515bbae4fa4685a300ebec509d8e11433ee3f7429576f6006" +
+        "6186e8d733e889df1884b981b58aeb045cb3b7ff3c7eb967aba48589cdaea697ed0bf43ea7f8a3633061301d0603551d0e04" +
+        "1604147bf79b59326860c4b9ca409f91d498b275db93a1301f0603551d230418301680147bf79b59326860c4b9ca409f91d4" +
+        "98b275db93a1300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d0403" +
+        "020348003045022051d9a558601cbf4a471f3cfe074408e6cd19929fad9218e2b8126e8a0fec6537022100ba7b6516a88689" +
+        "0b7e591d83ca76f508a8de0c2a6dc8c606b3ad7178d47b0492"

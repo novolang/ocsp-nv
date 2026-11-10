@@ -1,0 +1,250 @@
+// ocspresp.nv — the OCSPResponse of RFC 6960 section 4.2 read into typed
+// values: the status, the BasicOCSPResponse, its SingleResponses, and
+// the responder identifier.
+//
+// As in x509-nv, the structures that are signed are SPANS into the
+// caller's own buffer.  The signature of a response is computed over the
+// DER of the tbsResponseData exactly as it arrived, so a response is
+// never re-encoded, and the buffer must outlive the values read from it.
+
+use std.bytes
+use asn1oid
+use asn1pkix
+use asn1read
+use asn1univ
+use civil
+use ocsperr
+use ocspext
+use ocspoid
+use ocspreq
+
+// Who signed the response (RFC 6960 section 4.2.2.3).
+pub enum OcspResponderId
+    // The distinguished name of the responder's certificate.
+    OcspByName(name: AsnName)
+    // The SHA-1 hash of the responder's public key, the bytes inside the
+    // BIT STRING.
+    OcspByKey(key_hash: Bytes)
+
+// What the responder says about a certificate (RFC 6960 section 4.2.1).
+pub enum OcspCertStatus
+    // The certificate is not revoked.  It does not say the certificate
+    // was ever issued (RFC 6960 section 2.2).
+    OcspGood
+    // The certificate is revoked, or on hold, at this time.  `reason` is
+    // the CRLReason number, or -1 when the response gives none.
+    OcspRevoked(at: CivilDateTime, reason: Int)
+    // The responder does not know the certificate.
+    OcspUnknown
+
+// One answer, about one certificate.
+pub struct OcspSingleResponse
+    cert_id: OcspCertId
+    status: OcspCertStatus
+    // The time at which the status was known to be correct.
+    this_update: CivilDateTime
+    // The time at or before which newer information will be available.
+    // Absent, the responder says newer information is available all the
+    // time.
+    next_update: ?CivilDateTime
+    extensions: [AsnExtension]
+
+// The BasicOCSPResponse inside a successful response.
+pub struct OcspBasicResponse
+    // 1, the only version defined.
+    version: Int
+    responder: OcspResponderId
+    produced_at: CivilDateTime
+    responses: [OcspSingleResponse]
+    // The nonce of the response extensions, if there is one.
+    nonce: ?Bytes
+    // The extensions of the response data other than the nonce are
+    // carried as read.
+    extensions: [AsnExtension]
+    signature_algorithm: AsnAlgorithmId
+    signature: AsnBitString
+    // The tbsResponseData, whole: the bytes the signature covers.
+    tbs: AsnSpan
+    // The certificates the responder included, each a whole-value span.
+    certs: [AsnSpan]
+
+// A response read.  `basic` is present exactly when `status` is
+// successful.
+pub struct OcspResponse
+    status: OcspResponseStatus
+    basic: ?OcspBasicResponse
+
+// The ENUMERATED at `off`, which fits one byte in every use here.
+fn enumerated_at(src: Bytes, off: Int, limits: AsnLimits) -> Result<Int, OcspError>
+    let c = ocspext.der(asn1read.expect_at(src, off, 10, limits))!
+    if c.len != 1
+        return Err(OcspBadField("ENUMERATED", "is longer than one byte"))
+    Ok(bytes.byte_at(src, c.off) ?? 0)
+
+// The words of a CRLReason (RFC 5280 section 5.3.1).
+pub fn reason_name(code: Int) -> Str
+    if code == 0
+        "unspecified"
+    elif code == 1
+        "keyCompromise"
+    elif code == 2
+        "cACompromise"
+    elif code == 3
+        "affiliationChanged"
+    elif code == 4
+        "superseded"
+    elif code == 5
+        "cessationOfOperation"
+    elif code == 6
+        "certificateHold"
+    elif code == 8
+        "removeFromCRL"
+    elif code == 9
+        "privilegeWithdrawn"
+    elif code == 10
+        "aACompromise"
+    elif code < 0
+        "no reason given"
+    else
+        "reserved"
+
+// The words for a certificate status.
+pub fn cert_status_name(s: OcspCertStatus) -> Str
+    match s
+        OcspGood          => "good"
+        OcspRevoked(_, r) => "revoked, " + reason_name(r)
+        OcspUnknown       => "unknown"
+
+// The responder identifier at `off`.
+fn responder_at(src: Bytes, off: Int, limits: AsnLimits) -> Result<OcspResponderId, OcspError>
+    let n = ocspext.context_number(src, off, limits)!
+    if n == 1
+        let inner = ocspext.der(asn1read.expect_context_at(src, off, 1, limits))!
+        return Ok(OcspByName(ocspext.der(asn1pkix.name_at(src, inner.off, limits))!))
+    if n == 2
+        let inner = ocspext.der(asn1read.expect_context_at(src, off, 2, limits))!
+        return Ok(OcspByKey(ocspext.der_bytes(asn1univ.octet_string_at(src, inner.off, limits))!))
+    Err(OcspBadField("responderID", "is neither byName nor byKey"))
+
+// The certificate status at `off`: `[0]` good, `[1]` revoked, `[2]`
+// unknown, each IMPLICIT.
+fn cert_status_at(src: Bytes, off: Int, limits: AsnLimits) -> Result<OcspCertStatus, OcspError>
+    let n = ocspext.context_number(src, off, limits)!
+    if n == 0
+        return Ok(OcspGood)
+    if n == 2
+        return Ok(OcspUnknown)
+    if n != 1
+        return Err(OcspBadField("certStatus", "is not good, revoked or unknown"))
+    let kids = ocspext.der_spans(asn1read.children_at(src, off, limits))!
+    if list.len(kids) == 0
+        return Err(OcspMissingField("revocationTime"))
+    let at = ocspext.der(asn1univ.generalized_time_at(src, kids[0].off, limits))!
+    var reason = -1
+    if list.len(kids) > 1
+        let inner = ocspext.der(asn1read.expect_context_at(src, kids[1].off, 0, limits))!
+        reason = enumerated_at(src, inner.off, limits)!
+    Ok(OcspRevoked(at, reason))
+
+// The SingleResponse at `off`.
+fn single_at(src: Bytes, off: Int, limits: AsnLimits) -> Result<OcspSingleResponse, OcspError>
+    let kids = ocspext.members(src, off, limits, 3, ["certID", "certStatus", "thisUpdate"])!
+    let id = ocspreq.decode_cert_id_at(src, kids[0].off, limits)!
+    let status = cert_status_at(src, kids[1].off, limits)!
+    let this_update = ocspext.der(asn1univ.generalized_time_at(src, kids[2].off, limits))!
+    var next_update: ?CivilDateTime = None
+    var exts: [AsnExtension] = []
+    for k in kids[3:]
+        let n = ocspext.context_number(src, k.off, limits)!
+        let inner = ocspext.der(asn1read.expect_context_at(src, k.off, n, limits))!
+        if n == 0
+            next_update = Some(ocspext.der(asn1univ.generalized_time_at(src, inner.off, limits))!)
+        elif n == 1
+            exts = ocspext.extensions_at(src, inner.off, limits)!
+        else
+            return Err(OcspBadField("singleResponse", "has a member that is neither nextUpdate nor singleExtensions"))
+    Ok(OcspSingleResponse { cert_id: id, status: status, this_update: this_update,
+                            next_update: next_update, extensions: exts })
+
+// The BasicOCSPResponse at `off`.
+fn basic_at(src: Bytes, off: Int, limits: AsnLimits) -> Result<OcspBasicResponse, OcspError>
+    let kids = ocspext.members(src, off, limits, 3,
+                               ["tbsResponseData", "signatureAlgorithm", "signature"])!
+    let tbs = kids[0]
+    let parts = ocspext.members(src, tbs.off, limits, 3, ["responderID", "producedAt", "responses"])!
+    var i = 0
+    var version = 1
+    if ocspext.context_number(src, parts[0].off, limits)! == 0
+        let inner = ocspext.der(asn1read.expect_context_at(src, parts[0].off, 0, limits))!
+        version = ocspext.der(asn1univ.integer_at(src, inner.off, limits))! + 1
+        if version != 1
+            return Err(OcspBadField("version", "is not v1"))
+        i = 1
+    if list.len(parts) < i + 3
+        return Err(OcspMissingField(["responderID", "producedAt", "responses"][list.len(parts) - i]))
+    let responder = responder_at(src, parts[i].off, limits)!
+    let produced = ocspext.der(asn1univ.generalized_time_at(src, parts[i + 1].off, limits))!
+    var singles: [OcspSingleResponse] = []
+    for r in ocspext.members(src, parts[i + 2].off, limits, 0, [])!
+        list.push(singles, single_at(src, r.off, limits)!)
+    var nonce: ?Bytes = None
+    var exts: [AsnExtension] = []
+    if list.len(parts) > i + 3
+        let inner = ocspext.der(asn1read.expect_context_at(src, parts[i + 3].off, 1, limits))!
+        exts = ocspext.extensions_at(src, inner.off, limits)!
+        nonce = ocspext.nonce_of(exts, limits)!
+    var certs: [AsnSpan] = []
+    if list.len(kids) > 3
+        let inner = ocspext.der(asn1read.expect_context_at(src, kids[3].off, 0, limits))!
+        certs = ocspext.der_spans(asn1univ.sequence_at(src, inner.off, limits))!
+    Ok(OcspBasicResponse {
+        version: version, responder: responder, produced_at: produced, responses: singles,
+        nonce: nonce, extensions: exts,
+        signature_algorithm: ocspext.der(asn1pkix.algorithm_at(src, kids[1].off, limits))!,
+        signature: ocspext.der(asn1univ.bit_string_at(src, kids[2].off, limits))!,
+        tbs: tbs, certs: certs })
+
+// Read an OCSPResponse.
+//
+// A response whose status is not successful is read as its status alone.
+// A successful response must carry a BasicOCSPResponse, the only type
+// defined.
+pub fn parse_response(src: Bytes, limits: AsnLimits) -> Result<OcspResponse, OcspError>
+    ocspext.der(asn1read.read_document(src, limits))!
+    let outer = ocspext.members(src, 0, limits, 1, ["responseStatus"])!
+    let code = enumerated_at(src, outer[0].off, limits)!
+    let status = ocsperr.status_of_code(code)
+    match status
+        OcspStatusSuccessful => 0
+        _                    => return Ok(OcspResponse { status: status, basic: None })
+    if list.len(outer) < 2
+        return Err(OcspNoResponseBytes)
+    let wrapper = ocspext.der(asn1read.expect_context_at(src, outer[1].off, 0, limits))!
+    let rb = ocspext.members(src, wrapper.off, limits, 2, ["responseType", "response"])!
+    let kind = ocspext.der(asn1univ.oid_at(src, rb[0].off, limits))!
+    if not asn1oid.equals(kind, ocspoid.oid_ocsp_basic())
+        return Err(OcspNotBasic(asn1oid.oid_text(kind)))
+    let body = ocspext.der(asn1read.expect_at(src, rb[1].off, 4, limits))!
+    let basic = basic_at(src, body.off, limits)!
+    Ok(OcspResponse { status: status, basic: Some(basic) })
+
+// The bytes of the tbsResponseData, exactly as they arrived.
+pub fn tbs_bytes(src: Bytes, b: OcspBasicResponse) -> Bytes
+    asn1read.span_bytes(src, b.tbs)
+
+// The raw signature bytes, out of the BIT STRING they travel in.
+pub fn signature_bytes(b: OcspBasicResponse) -> Result<Bytes, OcspError>
+    if b.signature.unused_bits != 0
+        return Err(OcspBadField("signature", "has unused bits"))
+    Ok(bytes.clone(b.signature.data))
+
+// The answer for `id`, or `None`.
+//
+// The hash algorithm, both hashes and the serial must all match.  A
+// response may hold answers for several certificates, and the first one
+// that matches is returned.
+pub fn find_response(b: OcspBasicResponse, id: OcspCertId) -> ?OcspSingleResponse
+    for r in b.responses
+        if ocspreq.cert_id_equal(r.cert_id, id)
+            return Some(r)
+    None

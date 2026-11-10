@@ -1,0 +1,42 @@
+[package]
+name        = "ocsp-nv"
+version     = "0.1.0"
+description = "RFC 6960 OCSP over asn1-nv and x509-nv: the request with its CertIDs and the nonce of RFC 8954, the response with its status, BasicOCSPResponse, SingleResponses and responder identifier, the responder's authority and signature checked through an x509-nv verifier (ECDSA P-256 with p256-nv, RSA PKCS #1 v1.5 with rsa-nv), and the freshness rule as a function of a time the caller passes."
+license     = "Apache-2.0"
+
+stability   = "experimental"
+
+# `host`: the values are lists, byte buffers and strings, and a client
+# that checks a revocation answer runs on a machine with a heap.  Every
+# function is pure.  Fetching a response is an HTTP exchange this package
+# does not make, and the clock is an argument.
+layer       = "host"
+
+category    = "crypto"
+
+tags        = ["ocsp", "rfc6960", "rfc8954", "revocation", "x509", "certificate", "pkix", "sans-io"]
+repository  = "https://github.com/novolang/ocsp-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.24.0"
+
+# A library: no `main`, so `novo pkg build` type-checks and
+# effect-checks every module under `src/` and writes no binary.
+
+[docs.pages]
+"README.md" = "Is this certificate still good, according to the CA that issued it"
+
+[dependencies]
+# The DER reader and writer, and the certificate parser.  The range of
+# asn1-nv is x509-nv's, so both packages see one set of types.
+asn1-nv = "^0.1.1"
+x509-nv = "^0.1.0"
+
+# The dates of a response, and the arithmetic that compares them.
+calendar-nv = "^0.2.1"
+
+# SHA-1 and SHA-256 for the CertID.
+crypto-nv = "^0.1.8"
+
+# The two signature algorithms the shipped verifier checks.
+p256-nv = "^0.1.1"
+rsa-nv = "^0.1.0"

@@ -1,0 +1,104 @@
+// ocspext.nv — the helpers every OCSP structure shares: lifting the
+// reader's and the writer's refusals into `OcspError`, reading the
+// `Extensions` of a request or a response, and the nonce extension of
+// RFC 6960 section 4.4.1 as RFC 8954 revises it.
+
+use std.bytes
+use asn1oid
+use asn1pkix
+use asn1read
+use asn1univ
+use ocsperr
+use ocspoid
+
+// The nonce is 1 to 32 bytes (RFC 8954 section 2).
+pub const OCSP_NONCE_MAX = 32
+
+// A reader's result, with its refusal lifted into `OcspError`.
+pub fn der<T>(r: Result<T, AsnDecodeError>) -> Result<T, OcspError> []
+    match r
+        Ok(v)  => Ok(v)
+        Err(e) => Err(OcspNotDer(cause: e))
+
+// The same for a result that is a byte buffer, which is answered as a
+// copy.
+pub fn der_bytes(r: Result<Bytes, AsnDecodeError>) -> Result<Bytes, OcspError>
+    match r
+        Ok(v)  => Ok(bytes.clone(v))
+        Err(e) => Err(OcspNotDer(cause: e))
+
+// The same for a list of spans.
+pub fn der_spans(r: Result<[AsnSpan], AsnDecodeError>) -> Result<[AsnSpan], OcspError>
+    match r
+        Ok(v)  => Ok(v[:])
+        Err(e) => Err(OcspNotDer(cause: e))
+
+// A writer's result, with its refusal lifted into `OcspError`.
+pub fn wr<T>(r: Result<T, AsnEncodeError>) -> Result<T, OcspError> []
+    match r
+        Ok(v)  => Ok(v)
+        Err(e) => Err(OcspNotWritable(cause: e))
+
+// A writer's result that is a byte buffer, answered as a copy.
+pub fn wr_bytes(r: Result<Bytes, AsnEncodeError>) -> Result<Bytes, OcspError>
+    match r
+        Ok(v)  => Ok(bytes.clone(v))
+        Err(e) => Err(OcspNotWritable(cause: e))
+
+// The children of the SEQUENCE at `off`, refusing one with fewer than
+// `least`.  `names` has one name per required member, in order, for the
+// refusal.
+pub fn members(src: Bytes, off: Int, limits: AsnLimits, least: Int,
+               names: [Str]) -> Result<[AsnSpan], OcspError>
+    let kids = der_spans(asn1univ.sequence_at(src, off, limits))!
+    if list.len(kids) < least
+        return Err(OcspMissingField(names[list.len(kids)]))
+    Ok(kids)
+
+// The context-specific number of the tag at `off`, or -1 when the tag is
+// not context-specific.
+pub fn context_number(src: Bytes, off: Int, limits: AsnLimits) -> Result<Int, OcspError>
+    let t = der(asn1read.peek_tag_at(src, off, limits))!
+    match t.class
+        AsnContext => Ok(t.number)
+        _          => Ok(-1)
+
+// The extensions in the SEQUENCE OF Extension at `off`.
+//
+// Each is its OID, whether it is critical, and the bytes inside its
+// extnValue OCTET STRING.
+pub fn extensions_at(src: Bytes, off: Int, limits: AsnLimits) -> Result<[AsnExtension], OcspError>
+    var out: [AsnExtension] = []
+    for k in der_spans(asn1univ.sequence_at(src, off, limits))!
+        let parts = der_spans(asn1univ.sequence_at(src, k.off, limits))!
+        if list.len(parts) < 2 or list.len(parts) > 3
+            return Err(OcspBadField("extension", "is not an OID, an optional flag and a value"))
+        let id = der(asn1univ.oid_at(src, parts[0].off, limits))!
+        var critical = false
+        if list.len(parts) == 3
+            critical = der(asn1univ.boolean_at(src, parts[1].off, limits))!
+        let value = der_bytes(asn1univ.octet_string_at(src, parts[list.len(parts) - 1].off, limits))!
+        list.push(out, AsnExtension { oid: id, critical: critical, value: value })
+    Ok(out)
+
+// The nonce an extension list carries, or `None`.
+//
+// The extension's value is a DER OCTET STRING of 1 to 32 bytes.
+pub fn nonce_of(exts: [AsnExtension], limits: AsnLimits) -> Result<?Bytes, OcspError>
+    for e in exts
+        if asn1oid.equals(e.oid, ocspoid.oid_ocsp_nonce())
+            let n = der_bytes(asn1univ.octet_string_at(e.value, 0, limits))!
+            check_nonce(n)!
+            return Ok(Some(n))
+    Ok(None)
+
+// A nonce of 1 to 32 bytes, or the refusal.
+pub fn check_nonce(n: Bytes) -> Result<Int, OcspError>
+    let len = bytes.len(n)
+    if len < 1 or len > OCSP_NONCE_MAX
+        return Err(OcspBadNonce(len))
+    Ok(len)
+
+// Whether two byte strings hold the same bytes.
+pub fn same_bytes(a: Bytes, b: Bytes) -> Bool
+    bytes.to_hex(a) == bytes.to_hex(b)

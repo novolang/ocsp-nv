@@ -1,0 +1,107 @@
+// ocspsig.nv — an x509-nv signature verifier over the two algorithms the
+// registry can check: ECDSA on P-256 with p256-nv, and RSA with rsa-nv.
+//
+// x509-nv holds no cryptography. It takes the check as a value, an
+// `X509Verifier`, and this module builds one. It implements three
+// signature algorithms:
+//
+//   ecdsa-with-SHA256        a P-256 key, with p256-nv
+//   sha256WithRSAEncryption  RSASSA-PKCS1-v1_5 with SHA-256, with rsa-nv
+//   sha384WithRSAEncryption  RSASSA-PKCS1-v1_5 with SHA-384, with rsa-nv
+//
+// A response signed with anything else (SHA-1 with RSA, RSASSA-PSS, a
+// P-384 key, Ed25519) is reported as uncheckable by name and is never
+// reported as good.  `x509verify.combined` joins this verifier to
+// another that implements what this one does not.
+
+use std.bytes
+use asn1oid
+use asn1pkix
+use asn1read
+use asn1univ
+use hashing
+use p256
+use rsa
+use x509verify
+
+// The verifier: ECDSA P-256 and RSA PKCS #1 v1.5.
+pub fn verifier() -> X509Verifier
+    x509verify.verifier("ocsp-nv: ECDSA P-256, RSA PKCS#1 v1.5", supports_algorithm, verify_algorithm)
+
+// Whether an algorithm identifier is one of the three.
+pub fn supports_algorithm(o: AsnOid) -> Bool
+    asn1oid.equals(o, asn1oid.oid_ecdsa_with_sha256())
+        or asn1oid.equals(o, asn1oid.oid_sha256_with_rsa())
+        or asn1oid.equals(o, x509verify.oid_sha384_with_rsa())
+
+// Check `signature` over `message` with `key`, under the algorithm `alg`.
+//
+// An algorithm outside the three, and a key that is not of the kind the
+// algorithm needs, are uncheckable, not bad: the verifier cannot say
+// whether the signature holds.
+pub fn verify_algorithm(alg: AsnAlgorithmId, key: AsnSubjectPublicKeyInfo, message: Bytes,
+                        signature: Bytes) -> X509VerifyOutcome
+    let named = x509verify.algorithm_name(alg)
+    if asn1oid.equals(alg.algorithm, asn1oid.oid_ecdsa_with_sha256())
+        return verify_ecdsa_p256(named, key, message, signature)
+    if asn1oid.equals(alg.algorithm, asn1oid.oid_sha256_with_rsa())
+        return verify_rsa(named, RsaHash.Sha256, key, message, signature)
+    if asn1oid.equals(alg.algorithm, x509verify.oid_sha384_with_rsa())
+        return verify_rsa(named, RsaHash.Sha384, key, message, signature)
+    X509SignatureUncheckable(algorithm: named)
+
+// ECDSA with SHA-256 on P-256: the key's point, the signature's `r` and
+// `s` padded to 32 bytes, and the digest of the message.
+fn verify_ecdsa_p256(named: Str, key: AsnSubjectPublicKeyInfo, message: Bytes,
+                     signature: Bytes) -> X509VerifyOutcome
+    match asn1pkix.ec_curve_oid(key)
+        Err(_)    => return X509SignatureUncheckable(algorithm: named + " with a key that names no curve")
+        Ok(curve) =>
+            if not asn1oid.equals(curve, asn1oid.oid_prime256v1())
+                return X509SignatureUncheckable(algorithm: named + " on a curve other than P-256")
+    match asn1pkix.ec_public_key_xy(key)
+        Err(_)    => X509SignatureUncheckable(algorithm: named + " with a key that is not an uncompressed point")
+        Ok(point) =>
+            match p256.public_key_from_bytes(bytes.to_byte_list(point.x), bytes.to_byte_list(point.y))
+                Err(_)    => X509SignatureBad
+                Ok(pub_k) =>
+                    match asn1pkix.ecdsa_signature_rs(signature, 32, asn1read.default_limits())
+                        Err(_) => X509SignatureBad
+                        Ok(rs) =>
+                            let raw = list.concat(bytes.to_byte_list(rs.r), bytes.to_byte_list(rs.s))
+                            let digest = bytes.to_byte_list(hashing.sha256(message))
+                            match p256.ecdsa_verify(pub_k, digest, raw)
+                                Ok(true) => X509SignatureGood
+                                _        => X509SignatureBad
+
+// RSASSA-PKCS1-v1_5: the modulus and exponent out of the key's
+// RSAPublicKey, and the check rsa-nv makes.
+fn verify_rsa(named: Str, hash: RsaHash, key: AsnSubjectPublicKeyInfo, message: Bytes,
+              signature: Bytes) -> X509VerifyOutcome
+    if not asn1oid.equals(key.algorithm.algorithm, asn1oid.oid_rsa_encryption())
+        return X509SignatureUncheckable(algorithm: named + " with a key that is not an RSA key")
+    let der = key.public_key.data
+    match asn1univ.sequence_at(der, 0, asn1read.default_limits())
+        Err(_)   => X509SignatureUncheckable(algorithm: named + " with a key that is not an RSAPublicKey")
+        Ok(kids) =>
+            if list.len(kids) != 2
+                return X509SignatureUncheckable(algorithm: named + " with a key that is not an RSAPublicKey")
+            return verify_rsa_parts(named, hash, der, kids[0].off, kids[1].off, message, signature)
+
+// The modulus and the exponent of an RSAPublicKey, read at two offsets of
+// `der`, and the check.
+fn verify_rsa_parts(named: Str, hash: RsaHash, der: Bytes, n_at: Int, e_at: Int, message: Bytes,
+                    signature: Bytes) -> X509VerifyOutcome
+    match asn1univ.integer_bytes_at(der, n_at, asn1read.default_limits())
+        Err(_) => X509SignatureUncheckable(algorithm: named + " with a key that is not an RSAPublicKey")
+        Ok(n)  =>
+            match asn1univ.integer_bytes_at(der, e_at, asn1read.default_limits())
+                Err(_) => X509SignatureUncheckable(algorithm: named + " with a key that is not an RSAPublicKey")
+                Ok(e)  =>
+                    match rsa.public_key_from_bytes(n, e)
+                        Err(_) => X509SignatureUncheckable(algorithm: named + " with a key rsa-nv refuses")
+                        Ok(k)  =>
+                            if rsa.verify_pkcs1(k, hash, message, signature)
+                                X509SignatureGood
+                            else
+                                X509SignatureBad

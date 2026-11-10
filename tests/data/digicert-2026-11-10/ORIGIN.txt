@@ -1,0 +1,26 @@
+Origin of the bytes in this directory.
+
+Fetched on 2026-11-10 at 05:46:02Z (UTC) from the public internet.
+
+leaf.der
+    The certificate www.digicert.com served on port 443, from
+    openssl s_client -connect www.digicert.com:443 -servername www.digicert.com -showcerts
+    Its authorityInfoAccess extension names the OCSP responder http://ocsp.digicert.com.
+
+issuer.der
+    The second certificate of that chain: "DigiCert EV RSA CA G2".
+
+req_sha1.der
+    openssl ocsp -no_nonce -sha1 -issuer issuer.pem -cert leaf.pem -reqout req_sha1.der
+
+resp_sha1.der
+    The answer of http://ocsp.digicert.com to req_sha1.der:
+    curl -H 'Content-Type: application/ocsp-request' --data-binary @req_sha1.der http://ocsp.digicert.com
+    Status successful, certificate good, thisUpdate 2026-11-09 22:09:03Z,
+    nextUpdate 2026-11-16 21:09:03Z, sha256WithRSAEncryption.
+
+resp_sha256_nonce.der
+    The answer to a request with a SHA-256 CertID and a nonce: five bytes,
+    status 6 (unauthorized).
+
+tests/ocsp_real_tests.nv holds the same bytes in hexadecimal.
