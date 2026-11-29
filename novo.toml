@@ -1,6 +1,6 @@
 [package]
 name        = "ocsp-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "RFC 6960 OCSP over asn1-nv and x509-nv: the request with its CertIDs and the nonce of RFC 8954, the response with its status, BasicOCSPResponse, SingleResponses and responder identifier, the responder's authority and signature checked through an x509-nv verifier (ECDSA P-256 with p256-nv, RSA PKCS #1 v1.5 with rsa-nv), and the freshness rule as a function of a time the caller passes."
 license     = "Apache-2.0"
 
@@ -17,7 +17,7 @@ category    = "crypto"
 tags        = ["ocsp", "rfc6960", "rfc8954", "revocation", "x509", "certificate", "pkix", "sans-io"]
 repository  = "https://github.com/novolang/ocsp-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.24.0"
+novo        = ">= 0.26.3"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

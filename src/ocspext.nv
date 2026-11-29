@@ -106,7 +106,7 @@ pub fn check_nonce(n: Bytes) -> Result<Int, OcspError>
 
 // Whether two byte strings hold the same bytes.
 pub fn same_bytes(a: Bytes, b: Bytes) -> Bool
-    bytes.to_hex(a) == bytes.to_hex(b)
+    a == b
 
 // A DER value: the identifier octet `tag`, the length, and `body`.
 //
